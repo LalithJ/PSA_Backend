@@ -1,79 +1,52 @@
-<?php
+namespace App\Http\Controllers;
 
-namespace App\Http\Controllers\Api;
-
-use App\Http\Controllers\Controller;
-use App\Models\ExportRequest;
-use App\Models\SearchHistory;
-use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Illuminate\Support\Str;
+use Illuminate\Support\Facades\Storage;
+use Barryvdh\DomPDF\Facade\Pdf;
+use Maatwebsite\Excel\Facades\Excel;
+use App\Exports\PeopleExport; // We will create this next
 
 class ExportController extends Controller
 {
-    public function index(Request $request): JsonResponse
+    public function store(Request $request)
     {
-        $exports = ExportRequest::where('user_id', $request->user()->id)
-            ->orderBy('created_at', 'desc')
-            ->limit(10)
-            ->get()
-            ->map(function($export) {
-                return [
-                    'id' => $export->id,
-                    'searchId' => $export->search_id,
-                    'format' => $export->format,
-                    'status' => $export->status,
-                    'downloadUrl' => $export->download_url,
-                    'createdAt' => $export->created_at,
-                    'completedAt' => $export->completed_at,
-                ];
-            });
+        $data = $request->input('data');
+        $format = $request->input('format');
+        $options = $request->input('options');
 
-        return response()->json($exports->values());
-    }
+        // 1. Prepare data (Logic remains the same)
+        $reportData = collect($data)->map(function ($item) use ($options) {
+            $person = $item['person'];
+            $row = ['Name' => ($person['firstName'] ?? '') . ' ' . ($person['lastName'] ?? '')];
+            
+            if ($options['includeContactInfo']) $row['Email'] = $person['email'] ?? 'N/A';
+            if ($options['includeSkills']) $row['Skills'] = implode(', ', $person['skills'] ?? []);
+            if ($options['includeExperience']) $row['Company'] = $person['company'] ?? 'N/A';
+            
+            return $row;
+        });
 
-    public function store(Request $request): JsonResponse
-    {
-        $data = $request->validate([
-            'search_id' => 'nullable|string|uuid|exists:search_history,id',
-            'format' => 'required|in:csv,pdf,excel',
-            'filters' => 'nullable|array',
-            'data' => 'required|array' // The actual data to export
-        ]);
-
-        $export = ExportRequest::create([
-            'id' => Str::uuid(),
-            'user_id' => $request->user()->id,
-            'search_id' => $data['search_id'],
-            'format' => $data['format'],
-            'status' => 'pending',
-            'download_url' => null,
-        ]);
-
-        // Simulate export processing (in real app, this would be a job)
-        $this->processExport($export, $data['data'], $data['format']);
+        $fileName = 'export_' . time();
+        
+        // 2. USE THE LIBRARIES
+        if ($format === 'pdf') {
+            $filePath = "exports/{$fileName}.pdf";
+            $pdf = Pdf::loadView('exports.template', ['rows' => $reportData]);
+            Storage::disk('public')->put($filePath, $pdf->output());
+        } 
+        elseif ($format === 'excel') {
+            $filePath = "exports/{$fileName}.xlsx";
+            // The library handles the complex Excel XML structure for you
+            Excel::store(new GenericCollectionExport($reportData), $filePath, 'public');
+        } 
+        else {
+            $filePath = "exports/{$fileName}.csv";
+            Excel::store(new GenericCollectionExport($reportData), $filePath, 'public', \Maatwebsite\Excel\Excel::CSV);
+        }
 
         return response()->json([
-            'id' => $export->id,
-            'searchId' => $export->search_id,
-            'format' => $export->format,
-            'status' => $export->status,
-            'downloadUrl' => $export->download_url,
-            'createdAt' => $export->created_at,
-        ], 201);
-    }
-
-    private function processExport(ExportRequest $export, array $data, string $format): void
-    {
-        // Simulate processing delay
-        sleep(2);
-        
-        // Generate fake download URL
-        $filename = "people-export-{$export->id}.{$format}";
-        $export->update([
-            'status' => 'completed',
-            'download_url' => "/storage/exports/{$filename}",
-            'completed_at' => now(),
+            'downloadUrl' => Storage::url($filePath),
+            'format' => $format
         ]);
     }
 }

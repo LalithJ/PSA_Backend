@@ -8,7 +8,7 @@ use App\Http\Controllers\Api\ExportController;
 use App\Http\Controllers\Api\AnalyticsController;
 use App\Http\Controllers\Api\UserController;
 use Illuminate\Support\Facades\Route;
-
+use App\Http\Controllers\Api\ContactRevealController;
 // Public routes
 Route::post('/login', [AuthController::class, 'login']);
 Route::post('/register', [AuthController::class, 'register']);
@@ -22,6 +22,11 @@ Route::middleware('auth:sanctum')->group(function () {
     // People search
     Route::post('/people/search', [PeopleController::class, 'search']);
     Route::get('/people/{id}', [PeopleController::class, 'show']);
+
+    // Change /people/reveal to /contacts/reveal
+    Route::post('/contacts/reveal', [ContactRevealController::class, 'store']);
+
+
     Route::get('/people/suggestions/connections', [PeopleController::class, 'getSuggestedConnections']);
 
     // Search history

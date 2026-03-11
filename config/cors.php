@@ -2,7 +2,7 @@
 
 return [
     'paths' => ['api/*', 'sanctum/*', 'login', 'logout', 'register', 'csrf-cookie'],
-    'allowed_origins' => ['http://localhost:3000'],
+    'allowed_origins' => ['http://localhost:3000', 'http://localhost:3001'],
     'allowed_methods' => ['*'],
     'allowed_headers' => ['*'],
     'exposed_headers' => [],
