@@ -46,4 +46,9 @@ class User extends Authenticatable
     {
         return $this->hasMany(Connection::class, 'user_id');
     }
+
+    public function revealedContacts(): HasMany
+    {
+        return $this->hasMany(RevealedContact::class, 'user_id');
+    }
 }

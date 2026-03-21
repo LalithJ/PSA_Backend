@@ -52,4 +52,9 @@ class Person extends Model
     {
         return $this->hasMany(Connection::class, 'person_id');
     }
+
+    public function revealedBy(): HasMany
+    {
+        return $this->hasMany(RevealedContact::class, 'person_id');
+    }
 }
