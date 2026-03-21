@@ -24,7 +24,7 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/people/{id}', [PeopleController::class, 'show']);
 
     // Change /people/reveal to /contacts/reveal
-    Route::post('/contacts/reveal', [ContactRevealController::class, 'store']);
+    Route::post('/people/{person}/reveal', [ContactRevealController::class, 'store']);
 
 
     Route::get('/people/suggestions/connections', [PeopleController::class, 'getSuggestedConnections']);
@@ -50,4 +50,8 @@ Route::middleware('auth:sanctum')->group(function () {
     // User management
     Route::put('/user/profile', [UserController::class, 'updateProfile']);
     Route::put('/user/subscription', [UserController::class, 'updateSubscription']);
+
+    Route::get('/user/credits', function (Request $request) {
+        return response()->json(['credits' => $request->user()->credits]);
+    });
 });

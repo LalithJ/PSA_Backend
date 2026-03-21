@@ -98,16 +98,21 @@ class PeopleController extends Controller
 
     private function transformPerson($person, $isRevealed): array
     {
+        $rawEmail = (string)($person->email ?? '');
+        $rawPhone = (string)($person->phone ?? '');
         return [
             'id' => $person->id,
             'firstName' => $person->first_name,
             'lastName' => $person->last_name,
-            'email' => $isRevealed['email'] ? $person->email : $this->maskString($person->email),
-            'phone' => $isRevealed['phone'] ? $person->phone : $this->maskString($person->phone),
+            'email' => $isRevealed ? $rawEmail : ($rawEmail ? $this->maskString($rawEmail) : null),
+            'phone' => $isRevealed ? $rawPhone : ($rawPhone ? '+1 ****' : null),
             'company' => $person->company,
             'position' => $person->position,
             'location' => $person->location,
-            'skills' => $person->skills,
+            'avatar' => $person->avatar_url,
+            'linkedinUrl' => $person->linkedin_url,
+            'bio' => $person->bio,
+            'skills' => is_array($person->skills) ? $person->skills : json_decode($person->skills ?? '[]', true),
             'experiences' => $person->experiences,
             'education' => $person->education,
             'socialProfiles' => $person->socialProfiles,
@@ -142,5 +147,21 @@ class PeopleController extends Controller
         if (!empty($filters['name'])) $matched[] = 'name';
         if (!empty($filters['company'])) $matched[] = 'company';
         return $matched;
+    }
+    // In PeopleController.php
+    public function checkEmailStatus($id)
+    {
+        $person = Person::where('id', $id)
+            ->where('email_status', 'verified')
+            ->first();
+
+        if (!$person) {
+            return response()->json(['status' => 'pending'], 202);
+        }
+
+        return response()->json([
+            'status' => 'completed',
+            'email' => $person->email
+        ]);
     }
 }

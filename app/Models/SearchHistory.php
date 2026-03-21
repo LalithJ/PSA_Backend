@@ -28,7 +28,7 @@ class SearchHistory extends Model
         return $this->belongsTo(User::class, 'user_id');
     }
 
-    public function exportRequests(): HasMany
+    public function exportRequests(): \Illuminate\Database\Eloquent\Relations\HasMany
     {
         return $this->hasMany(ExportRequest::class, 'search_id');
     }

@@ -31,69 +31,72 @@ class ContactRevealController extends Controller
     /**
      * POST handler for the REVEAL button.
      */
-    public function store(Request $request): \Illuminate\Http\JsonResponse
+    public function store(Request $request, $personId): \Illuminate\Http\JsonResponse
     {
-        $request->validate([
-            'person_id' => 'required|string|exists:people,id',
-            'type' => 'required|in:email,phone',
-        ]);
-
-        /** @var \App\Models\User $user */
+        $request->validate(['type' => 'required|in:email,phone']);
         $user = $request->user();
-        $personId = $request->person_id;
         $type = $request->type;
-        $cost = 1; // Define the credit cost for a reveal
+        $person = Person::findOrFail($personId);
 
-        // 1. Check if the person and the requested data field exist and are not empty
-        $person = Person::find($personId);
         $contact_value = $person->{$type};
+        $cost = 1;
 
-        if (empty($contact_value)) {
-            return response()->json(['message' => 'Contact data not available for this person.'], 404);
+        // 1. HANDLE EXISTING DATA (Instant Path)
+        if (!empty($contact_value)) {
+            // If it's already "Not Found", it's free. If it's an email, it's paid.
+            $actualCost = ($contact_value === 'Not Found') ? 0 : $cost;
+            return $this->processReveal($user, $person, $type, $actualCost, $contact_value);
         }
 
-        // 2. Check if the user has already revealed this specific contact info
+        // 2. HANDLE EMPTY DATA (Discovery Path)
+        // IMPORTANT: Check credits BEFORE triggering the job
+        if ($user->credits < $cost) {
+            return response()->json([
+                'message' => 'Insufficient credits to start discovery.',
+                'required_credits' => $cost,
+                'current_credits' => $user->credits,
+            ], 403);
+        }
+
+        // 3. TRIGGER DISCOVERY
+        // Since we verified credits, we can now safely dispatch the job
+        // DiscoveryJob::dispatch($person->id, $type, $user->id);
+
+        return response()->json([
+            'status' => 'processing',
+            'message' => 'Credits verified. Discovery in progress...'
+        ], 202);
+    }
+
+    /**
+     * Helper to handle the actual DB transaction for reveals
+     */
+    private function processReveal($user, $person, $type, $cost, $value)
+    {
+        // Check if already revealed by this specific user
         $alreadyRevealed = $user->revealedContacts()
-            ->where('person_id', $personId)
+            ->where('person_id', $person->id)
             ->where('type', $type)
             ->exists();
 
         if ($alreadyRevealed) {
-            return response()->json([
-                'message' => 'Contact detail already revealed.',
-                'data' => [$type => $contact_value]
-            ]);
+            return response()->json(['value' => $value]);
         }
 
-        // 3. Check if the user has enough credits
-        if ($user->credits < $cost) {
-            return response()->json([
-                'message' => 'Insufficient credits.',
-                'required_credits' => $cost,
-                'current_credits' => $user->credits,
-            ], 403); // 403 Forbidden
-        }
-
-        // 4. Use a database transaction to perform the unlock
-        // This ensures that we only deduct credits if the reveal record is created successfully.
         try {
-            DB::transaction(function () use ($user, $personId, $type, $cost) {
-                // Decrement user credits
-                $user->decrement('credits', $cost);
-
-                // Create the record in the revealed_contacts table
+            DB::transaction(function () use ($user, $person, $type, $cost) {
+                if ($cost > 0) {
+                    $user->decrement('credits', $cost);
+                }
                 $user->revealedContacts()->create([
-                    'person_id' => $personId,
+                    'person_id' => $person->id,
                     'type' => $type,
                 ]);
             });
+            $user->refresh();
+            return response()->json(['value' => $value]);
         } catch (\Exception $e) {
-            // Log the exception for debugging
-            report($e);
-            return response()->json(['message' => 'An error occurred while revealing the contact.'], 500);
+            return response()->json(['message' => 'Transaction failed'], 500);
         }
-
-        // 5. Success: Return the "clean" contact data
-        return response()->json(['data' => [$type => $contact_value]]);
     }
 }
