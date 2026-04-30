@@ -4,13 +4,16 @@ namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Support\Str;
 
 class Experience extends Model
 {
+    protected $table = 'experience';
     protected $keyType = 'string';
     public $incrementing = false;
 
     protected $fillable = [
+        'id',
         'person_id',
         'company',
         'position',
@@ -26,8 +29,18 @@ class Experience extends Model
         'current' => 'boolean',
     ];
 
-    // Specify the exact table name
-    protected $table = 'experience';
+    /**
+     * Handle UUID generation for the experience record.
+     */
+    protected static function boot()
+    {
+        parent::boot();
+        static::creating(function ($model) {
+            if (empty($model->id)) {
+                $model->id = (string) Str::uuid();
+            }
+        });
+    }
 
     public function person(): BelongsTo
     {

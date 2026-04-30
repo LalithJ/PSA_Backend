@@ -52,6 +52,10 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::put('/user/subscription', [UserController::class, 'updateSubscription']);
 
     Route::get('/user/credits', function (Request $request) {
-        return response()->json(['credits' => $request->user()->credits]);
+        return response()->json([
+            'monthly' => $request->user()->monthly_credits,
+            'topup' => $request->user()->topup_credits,
+            'total' => $request->user()->monthly_credits + $request->user()->topup_credits
+        ]);
     });
 });

@@ -5,62 +5,43 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use Illuminate\Http\Request;
 use App\Models\RevealedContact;
+use App\Models\MyContact;
 use App\Models\Person;
+use App\Models\CreditTransaction;
+use App\Models\User;
 use Illuminate\Support\Facades\DB;
 
 class ContactRevealController extends Controller
 {
-    /**
-     * Check reveal status for a list of IDs.
-     * Used internally by PeopleSearchController.
-     */
-    public function checkRevealStatus($userId, array $personIds)
-    {
-        return RevealedContact::where('user_id', $userId)
-            ->whereIn('person_id', $personIds)
-            ->get()
-            ->groupBy('person_id')
-            ->map(function ($items) {
-                return [
-                    'email' => $items->contains('type', 'email'),
-                    'phone' => $items->contains('type', 'phone'),
-                ];
-            });
-    }
-
-    /**
-     * POST handler for the REVEAL button.
-     */
     public function store(Request $request, $personId): \Illuminate\Http\JsonResponse
     {
         $request->validate(['type' => 'required|in:email,phone']);
+
         $user = $request->user();
         $type = $request->type;
-        $person = Person::findOrFail($personId);
 
-        $contact_value = $person->{$type};
+        $person = Person::findOrFail($personId);
+        $contactValue = $person->{$type};
         $cost = 1;
 
-        // 1. HANDLE EXISTING DATA (Instant Path)
-        if (!empty($contact_value)) {
-            // If it's already "Not Found", it's free. If it's an email, it's paid.
-            $actualCost = ($contact_value === 'Not Found') ? 0 : $cost;
-            return $this->processReveal($user, $person, $type, $actualCost, $contact_value);
+        $totalCredits = $user->monthly_credits + $user->topup_credits;
+
+        // If contact exists already in DB
+        if (!empty($contactValue)) {
+
+            $actualCost = $cost;
+
+            if ($totalCredits < $actualCost) {
+                return $this->insufficientCreditsResponse($totalCredits, $actualCost);
+            }
+
+            return $this->processReveal($user->id, $person, $type, $actualCost, $contactValue);
         }
 
-        // 2. HANDLE EMPTY DATA (Discovery Path)
-        // IMPORTANT: Check credits BEFORE triggering the job
-        if ($user->credits < $cost) {
-            return response()->json([
-                'message' => 'Insufficient credits to start discovery.',
-                'required_credits' => $cost,
-                'current_credits' => $user->credits,
-            ], 403);
+        // No data yet → discovery flow
+        if ($totalCredits < $cost) {
+            return $this->insufficientCreditsResponse($totalCredits, $cost);
         }
-
-        // 3. TRIGGER DISCOVERY
-        // Since we verified credits, we can now safely dispatch the job
-        // DiscoveryJob::dispatch($person->id, $type, $user->id);
 
         return response()->json([
             'status' => 'processing',
@@ -69,34 +50,119 @@ class ContactRevealController extends Controller
     }
 
     /**
-     * Helper to handle the actual DB transaction for reveals
+     * SAFE REVEAL LOGIC (CONCURRENCY SAFE)
      */
-    private function processReveal($user, $person, $type, $cost, $value)
+    private function processReveal($userId, $person, $type, $cost, $value)
     {
-        // Check if already revealed by this specific user
-        $alreadyRevealed = $user->revealedContacts()
-            ->where('person_id', $person->id)
-            ->where('type', $type)
-            ->exists();
+        return DB::transaction(function () use ($userId, $person, $type, $cost, $value) {
 
-        if ($alreadyRevealed) {
-            return response()->json(['value' => $value]);
-        }
+            // ✅ LOCK USER ROW
+            $user = User::where('id', $userId)
+                ->lockForUpdate()
+                ->first();
 
-        try {
-            DB::transaction(function () use ($user, $person, $type, $cost) {
-                if ($cost > 0) {
-                    $user->decrement('credits', $cost);
-                }
-                $user->revealedContacts()->create([
-                    'person_id' => $person->id,
-                    'type' => $type,
+            if (!$user) {
+                return response()->json(['message' => 'User not found'], 404);
+            }
+
+            // 🔒 STRICT DUPLICATE PREVENTION (NOW SAFE)
+            $alreadyRevealed = RevealedContact::where('user_id', $user->id)
+                ->where('person_id', $person->id)
+                ->where('type', $type)
+                ->lockForUpdate()
+                ->exists();
+
+            if ($alreadyRevealed) {
+                return response()->json(['value' => $value]);
+            }
+
+            // 💳 CREDIT CHECK
+            $availableCredits = $user->monthly_credits + $user->topup_credits;
+
+            if ($availableCredits < $cost) {
+                return response()->json([
+                    'message' => 'Insufficient credits.',
+                    'required' => $cost,
+                    'current' => $availableCredits,
+                ], 403);
+            }
+
+            // 💳 DEDUCTION LOGIC
+            if ($user->monthly_credits >= $cost) {
+                $user->decrement('monthly_credits', $cost);
+            } else {
+                $remaining = $cost - $user->monthly_credits;
+
+                $user->update([
+                    'monthly_credits' => 0,
+                    'topup_credits' => max(0, $user->topup_credits - $remaining),
                 ]);
-            });
-            $user->refresh();
+            }
+
+            // 🧾 CREDIT TRANSACTION
+            $transaction = CreditTransaction::create([
+                'user_id' => $user->id,
+                'amount' => -$cost,
+                'type' => 'reveal_deduction',
+                'description' => "Revealed {$type} for {$person->first_name} {$person->last_name}",
+                'reference_id' => $person->id
+            ]);
+
+            // 🧾 REVEAL RECORD (protected by DB constraint anyway)
+            RevealedContact::create([
+                'user_id' => $user->id,
+                'person_id' => $person->id,
+                'type' => $type,
+                'credit_transaction_id' => $transaction->id
+            ]);
+
+            // 📇 SYNC CONTACTS
+            MyContact::updateOrCreate(
+                [
+                    'user_id' => $user->id,
+                    'person_id' => $person->id
+                ],
+                [
+                    'source' => 'reveal',
+                    'is_revealed' => true,
+                    'revealed_at' => now()
+                ]
+            );
+
             return response()->json(['value' => $value]);
-        } catch (\Exception $e) {
-            return response()->json(['message' => 'Transaction failed'], 500);
+        });
+    }
+
+    /**
+     * USED BY PeopleController
+     */
+    public function checkRevealStatus($userId, array $personIds)
+    {
+        $reveals = RevealedContact::where('user_id', $userId)
+            ->whereIn('person_id', $personIds)
+            ->get()
+            ->groupBy('person_id');
+
+        $result = [];
+
+        foreach ($personIds as $id) {
+            $items = $reveals->get($id, collect());
+
+            $result[$id] = [
+                'email' => $items->contains('type', 'email'),
+                'phone' => $items->contains('type', 'phone'),
+            ];
         }
+
+        return collect($result);
+    }
+
+    private function insufficientCreditsResponse($current, $required)
+    {
+        return response()->json([
+            'message' => 'Insufficient credits.',
+            'required' => $required,
+            'current' => $current,
+        ], 403);
     }
 }

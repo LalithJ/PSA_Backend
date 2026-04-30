@@ -4,13 +4,16 @@ namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Support\Str;
 
 class Person extends Model
 {
+    protected $table = 'people';
     protected $keyType = 'string';
     public $incrementing = false;
 
     protected $fillable = [
+        'id', // Added for UUID consistency
         'first_name',
         'last_name',
         'email',
@@ -30,8 +33,18 @@ class Person extends Model
         'last_updated' => 'datetime',
     ];
 
-    // Specify the exact table name since it's not plural
-    protected $table = 'people';
+    /**
+     * Ensure UUID is generated if not provided during manual insertion.
+     */
+    protected static function boot()
+    {
+        parent::boot();
+        static::creating(function ($model) {
+            if (empty($model->id)) {
+                $model->id = (string) Str::uuid();
+            }
+        });
+    }
 
     public function experiences(): HasMany
     {
@@ -53,6 +66,9 @@ class Person extends Model
         return $this->hasMany(Connection::class, 'person_id');
     }
 
+    /**
+     * Users who have spent credits to reveal this person's contact info.
+     */
     public function revealedBy(): HasMany
     {
         return $this->hasMany(RevealedContact::class, 'person_id');
