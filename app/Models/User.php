@@ -7,21 +7,25 @@ use Illuminate\Database\Eloquent\Relations\HasOne;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Laravel\Sanctum\HasApiTokens;
+use Laravel\Cashier\Billable;
 
 class User extends Authenticatable
 {
-    use HasApiTokens;
+    use HasApiTokens, Billable;
 
     protected $fillable = [
         'first_name',
         'last_name',
         'email',
         'password',
-        'monthly_credits',
-        'topup_credits',
+        'reveal_monthly_credits',
+        'reveal_topup_credits',
+        'ai_gen_monthly_credits',
+        'ai_gen_topup_credits',
         'subscription_plan_id',
         'subscription_expires_at',
         'last_credit_reset_at',
+        'ai_gen_last_reset_at',
     ];
 
     protected $hidden = [
@@ -34,9 +38,11 @@ class User extends Authenticatable
         'password' => 'hashed',
         'subscription_expires_at' => 'datetime',
         'last_credit_reset_at' => 'datetime',
+        'ai_gen_last_reset_at' => 'datetime',
     ];
     protected $appends = [
         'remaining_searches',
+        'remaining_daily_searches',
     ];
 
     /**
@@ -83,13 +89,48 @@ class User extends Authenticatable
     {
         return $this->hasMany(CreditTransaction::class, 'user_id');
     }
+
+    /**
+     * Reveal credit system transactions (reveal_monthly_credit, reveal_topup_credit, reveal_credit_deduction, reveal_credit_refund).
+     */
+    public function revealCreditTransactions(): HasMany
+    {
+        return $this->hasMany(CreditTransaction::class, 'user_id')
+            ->whereIn('type', ['reveal_monthly_credit', 'reveal_topup_credit', 'reveal_credit_deduction', 'reveal_credit_refund']);
+    }
+
+    /**
+     * AI generation credit system transactions (ai_gen_monthly_credit, ai_gen_topup_credit, ai_gen_credit_deduction, ai_gen_credit_refund).
+     */
+    public function aiGenCreditTransactions(): HasMany
+    {
+        return $this->hasMany(CreditTransaction::class, 'user_id')
+            ->whereIn('type', ['ai_gen_monthly_credit', 'ai_gen_topup_credit', 'ai_gen_credit_deduction', 'ai_gen_credit_refund']);
+    }
     public function getRemainingSearchesAttribute(): int
     {
-        $limit = $this->plan->search_limit ?? 0;
+        $limit = $this->plan->monthly_search_limit ?? 0;
 
         // This uses the index we just created
         $used = $this->searchHistory()
             ->where('created_at', '>=', now()->startOfMonth())
+            ->count();
+
+        return max(0, $limit - $used);
+    }
+
+    /**
+     * Remaining daily searches for the current UTC calendar day.
+     * Mirrors the existing monthly mechanism (SearchHistory count since the
+     * period start), extended to the UTC day boundary. This is a server-side
+     * anti-abuse cap, NOT a credit balance.
+     */
+    public function getRemainingDailySearchesAttribute(): int
+    {
+        $limit = $this->plan->daily_search_limit ?? 0;
+
+        $used = $this->searchHistory()
+            ->where('created_at', '>=', now()->startOfDay())
             ->count();
 
         return max(0, $limit - $used);

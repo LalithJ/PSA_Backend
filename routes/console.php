@@ -2,7 +2,23 @@
 
 use Illuminate\Foundation\Inspiring;
 use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\Schedule;
 
 Artisan::command('inspire', function () {
     $this->comment(Inspiring::quote());
 })->purpose('Display an inspiring quote');
+
+// Search-Jobs reconciler / backstop: every minute advance any in-flight search_jobs
+// toward a native terminal state (poll provider -> import promoted_data -> ack).
+// NOTE: "real-time" progress is NOT driven by this tick. The user-facing poll
+// (GET /api/search-jobs/{uuid}, fired every ~3s by React) calls SearchJobRunner's
+// finalizeIfReady() directly, so the actively-watched job is advanced and its
+// completion promoted the moment the next poll observes it — sub-second to ~3s,
+// independent of this (once-per-minute) scheduler. This tick exists only to reach
+// terminal for jobs NO browser is currently polling (e.g. the tab was closed).
+if (file_exists(base_path('app/Models/SearchJob.php'))) {
+    Schedule::command('search-jobs:run')
+        ->everyMinute()
+        ->withoutOverlapping()
+    ;
+}

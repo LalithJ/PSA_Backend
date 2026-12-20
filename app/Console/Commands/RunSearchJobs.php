@@ -1,0 +1,57 @@
+<?php
+
+namespace App\Console\Commands;
+
+use App\Models\SearchJob;
+use App\Services\SearchJobs\SearchJobRunner;
+use Illuminate\Console\Command;
+
+/**
+ * Run the Search-Jobs reconciler/worker over the active (in-flight) search_jobs
+ * and advance each toward a native terminal state (poll provider -> import
+ * promoted_data into people -> ack -> succeed/no_results/failed).
+ *
+ * Idempotent + bounded: skips terminal/nonexistent jobs; a single run does a few
+ * rounds of provider polling (native states are long-lived), so it is safe to run
+ * every minute via the scheduler or as a standalone worker tick.
+ */
+class RunSearchJobs extends Command
+{
+    protected $signature = 'search-jobs:run {--limit=50}';
+    protected $description = 'Advance in-flight search_jobs to a terminal state (poll provider, import people, ack).';
+
+    public function __construct(protected SearchJobRunner $runner)
+    {
+        parent::__construct();
+    }
+
+    public function handle(): int
+    {
+        $limit = (int) $this->option('limit');
+
+        $active = SearchJob::query()
+            ->whereNotIn('status', SearchJob::TERMINAL)
+            ->latest('created_at')
+            ->limit($limit)
+            ->get();
+
+        if ($active->isEmpty()) {
+            $this->line('No in-flight search jobs.');
+            return self::SUCCESS;
+        }
+
+        $counts = [];
+        foreach ($active as $job) {
+            $out = $this->runner->runJob($job->uuid);
+            $st = $out['status'] ?? 'unknown';
+            $counts[$st] = ($counts[$st] ?? 0) + 1;
+            $this->line(sprintf('[%s] %s → %s', substr($job->uuid, 0, 8), $job->uuid, $st));
+            if (($out['imported'] ?? 0) > 0) {
+                $this->line(sprintf('       imported %d record(s) into people', $out['imported']));
+            }
+        }
+
+        $this->info('Done: ' . json_encode($counts));
+        return self::SUCCESS;
+    }
+}

@@ -9,9 +9,20 @@ use App\Http\Controllers\Api\AnalyticsController;
 use App\Http\Controllers\Api\UserController;
 use Illuminate\Support\Facades\Route;
 use App\Http\Controllers\Api\ContactRevealController;
+use App\Http\Controllers\Api\LeadSearchController;
+use App\Http\Controllers\Api\ScraperJobController;
+use App\Http\Controllers\Api\SearchJobController;
+use App\Http\Controllers\Api\MessageController;
+use App\Http\Controllers\Api\EmailScraperJobController;
+use App\Http\Controllers\Api\TopupController;
+use App\Http\Controllers\Api\StripeWebhookController;
+use Illuminate\Http\Request;
 // Public routes
 Route::post('/login', [AuthController::class, 'login']);
 Route::post('/register', [AuthController::class, 'register']);
+
+// Stripe webhook (public, no auth — signature verified inside the controller).
+Route::post('/stripe/webhook', [StripeWebhookController::class, 'handle']);
 
 // Protected routes
 Route::middleware('auth:sanctum')->group(function () {
@@ -22,9 +33,10 @@ Route::middleware('auth:sanctum')->group(function () {
     // People search
     Route::post('/people/search', [PeopleController::class, 'search']);
     Route::get('/people/{id}', [PeopleController::class, 'show']);
+    Route::get('/my-contacts', [PeopleController::class, 'myContacts']);
 
-    // Change /people/reveal to /contacts/reveal
-    Route::post('/people/{person}/reveal', [ContactRevealController::class, 'store']);
+   
+  
 
 
     Route::get('/people/suggestions/connections', [PeopleController::class, 'getSuggestedConnections']);
@@ -50,12 +62,50 @@ Route::middleware('auth:sanctum')->group(function () {
     // User management
     Route::put('/user/profile', [UserController::class, 'updateProfile']);
     Route::put('/user/subscription', [UserController::class, 'updateSubscription']);
+    Route::get('/plans', [UserController::class, 'plans']);
 
     Route::get('/user/credits', function (Request $request) {
         return response()->json([
-            'monthly' => $request->user()->monthly_credits,
-            'topup' => $request->user()->topup_credits,
-            'total' => $request->user()->monthly_credits + $request->user()->topup_credits
+            'reveal_monthly_credits' => $request->user()->reveal_monthly_credits,
+            'reveal_topup_credits' => $request->user()->reveal_topup_credits,
+            'total' => $request->user()->reveal_monthly_credits + $request->user()->reveal_topup_credits
         ]);
     });
+
+    // Search jobs (top-level people-miss contract; React polls ONLY this)
+    Route::get('/search-jobs', [SearchJobController::class, 'index']);
+    Route::get('/search-jobs/{searchJobUuid}', [SearchJobController::class, 'show']);
+
+    // Lead search (RETIRED at L5: dead legacy, returns leads + creates scraper_jobs
+    // directly; violates "leads never user-visible". Route removed; file kept for
+    // reference until L7 cleanup.)
+    // Route::post('/leads/search', [LeadSearchController::class, 'search']);
+
+    // Scraper jobs — RETIRED (2026-09-19). Legacy people-search scraper UI that read the
+    // Laravel DB's `scraper_jobs`/`leads` tables DIRECTLY, bypassing the HTTP-only scraper
+    // boundary and the dedicated `psa_scraper_db`. Verified no rendered UI / live caller uses
+    // these (React Search History was repointed to /api/search-jobs on 2026-09-10). Removed
+    // per the Search-Jobs L7 retirement.
+    // Route::get('/scraper-jobs', [ScraperJobController::class, 'index']);
+    // Route::get('/scraper-jobs/{scraperJob}', [ScraperJobController::class, 'show']);
+
+    // email phone search
+      Route::post('/people/{personId}/reveal', [ContactRevealController::class, 'store']);
+      // NOTE: this is the SEPARATE email/phone-REVEAL domain (EmailScraperJob), NOT the Search-Jobs
+      // people-search scraper. Renamed from /scraper/jobs/... to /emailscraper/jobs/... (2026-09-19)
+      // to stop it being confused with the Search-Jobs scrape_jobs endpoints.
+      Route::get('/emailscraper/jobs/{jobUuid}/progress', [EmailScraperJobController::class, 'checkProgress']);
+
+    // AI message composer (agent.md)
+    Route::get('/generated-messages', [MessageController::class, 'index']);
+    Route::get('/people/{contactId}/message-context', [MessageController::class, 'context']);
+    Route::post('/people/{contactId}/generate-message', [MessageController::class, 'generate']);
+    Route::get('/people/{contactId}/generated-messages', [MessageController::class, 'history']);
+    Route::get('/generated-messages/{generatedMessage}', [MessageController::class, 'show']);
+    Route::patch('/generated-messages/{generatedMessage}', [MessageController::class, 'update']);
+
+    // Credit top-up (reveal + AI-gen wallets) — Stripe-ready
+    Route::get('/topup-packages', [TopupController::class, 'packages']);
+    Route::post('/topup/purchase', [TopupController::class, 'purchase']);
+
 });

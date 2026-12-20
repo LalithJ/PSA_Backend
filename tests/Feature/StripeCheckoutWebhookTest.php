@@ -1,0 +1,412 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\SubscriptionPlan;
+use App\Models\TopupPackage;
+use App\Models\User;
+use App\Services\SubscriptionService;
+use App\Services\TopUpService;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Config;
+use Illuminate\Support\Facades\Schema;
+use Stripe\WebhookSignature;
+use Tests\TestCase;
+
+class StripeCheckoutWebhookTest extends TestCase
+{
+    use RefreshDatabase {
+        refreshDatabase as protected baseRefresh;
+    }
+
+    protected function refreshDatabase(): void
+    {
+        // no-op: schema created in setUp()
+    }
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        foreach (['personal_access_tokens', 'user_profiles', 'search_history', 'topup_packages', 'subscription_plans', 'users'] as $t) {
+            Schema::dropIfExists($t);
+        }
+
+        Schema::create('users', function ($t) {
+            $t->id();
+            $t->string('first_name')->nullable();
+            $t->string('last_name')->nullable();
+            $t->string('name')->nullable();
+            $t->string('email')->unique();
+            $t->string('password');
+            $t->foreignId('subscription_plan_id')->nullable();
+            $t->integer('reveal_monthly_credits')->default(0);
+            $t->integer('reveal_topup_credits')->default(0);
+            $t->integer('ai_gen_monthly_credits')->default(0);
+            $t->integer('ai_gen_topup_credits')->default(0);
+            $t->timestamp('subscription_expires_at')->nullable();
+            $t->timestamps();
+        });
+
+        Schema::create('subscription_plans', function ($t) {
+            $t->id();
+            $t->string('slug')->unique();
+            $t->string('code')->nullable();
+            $t->string('name');
+            $t->integer('reveal_monthly_credits');
+            $t->integer('monthly_search_limit');
+            $t->integer('daily_search_limit')->default(0);
+            $t->integer('ai_gen_limit')->default(0);
+            $t->integer('max_results_per_query')->default(30);
+            $t->decimal('price', 8, 2);
+            $t->decimal('annual_price', 8, 2)->default(0);
+            $t->string('currency', 3)->default('USD');
+            $t->string('stripe_product_id')->nullable();
+            $t->string('stripe_monthly_price_id')->nullable();
+            $t->string('stripe_annual_price_id')->nullable();
+            $t->boolean('is_active')->default(true);
+            $t->boolean('payment_gateway_required')->default(false);
+            $t->timestamps();
+        });
+
+        Schema::create('topup_packages', function ($t) {
+            $t->id();
+            $t->string('name');
+            $t->integer('credits');
+            $t->string('wallet')->default('reveal');
+            $t->boolean('payment_gateway_required')->default(false);
+            $t->decimal('price', 8, 2);
+            $t->string('stripe_price_id')->nullable();
+            $t->boolean('is_active')->default(true);
+            $t->timestamps();
+        });
+
+        Schema::create('user_profiles', function ($t) {
+            $t->uuid('id')->primary();
+            $t->string('email')->nullable();
+            $t->string('first_name')->nullable();
+            $t->string('last_name')->nullable();
+            $t->string('avatar_url')->nullable();
+            $t->text('bio')->nullable();
+            $t->string('phone')->nullable();
+            $t->string('location')->nullable();
+            $t->enum('role', ['admin', 'user', 'premium'])->default('user');
+            $t->enum('subscription_plan', ['free', 'basic', 'premium', 'enterprise'])->default('free');
+            $t->timestamp('subscription_expires_at')->nullable();
+            $t->timestamp('last_login_at')->nullable();
+            $t->foreignId('user_id')->nullable()->constrained('users')->onDelete('cascade');
+            $t->timestamps();
+        });
+
+        Schema::create('search_history', function ($t) {
+            $t->id();
+            $t->foreignId('user_id')->constrained('users')->onDelete('cascade');
+            $t->string('query')->nullable();
+            $t->json('filters')->nullable();
+            $t->timestamps();
+        });
+
+        Schema::create('credit_transactions', function ($t) {
+            $t->id();
+            $t->foreignId('user_id')->constrained('users')->onDelete('cascade');
+            $t->integer('amount');
+            $t->string('type');
+            $t->string('description')->nullable();
+            $t->string('reference_id')->nullable();
+            $t->timestamps();
+        });
+
+        Schema::create('personal_access_tokens', function ($t) {
+            $t->id();
+            $t->morphs('tokenable');
+            $t->string('name');
+            $t->string('token', 64)->unique();
+            $t->text('abilities')->nullable();
+            $t->timestamp('last_used_at')->nullable();
+            $t->timestamp('expires_at')->nullable();
+            $t->timestamps();
+        });
+
+        $now = now();
+        $plans = [
+            ['slug' => 'starter', 'code' => 'starter', 'name' => 'Starter', 'reveal_monthly_credits' => 300, 'monthly_search_limit' => 1000, 'daily_search_limit' => 200, 'ai_gen_limit' => 100, 'max_results_per_query' => 30, 'price' => 19.00, 'annual_price' => 190.00, 'currency' => 'USD', 'stripe_monthly_price_id' => 'price_start_m', 'stripe_annual_price_id' => 'price_start_a', 'is_active' => true, 'payment_gateway_required' => true, 'created_at' => $now, 'updated_at' => $now],
+            ['slug' => 'pro', 'code' => 'pro', 'name' => 'Pro', 'reveal_monthly_credits' => 1000, 'monthly_search_limit' => 10000, 'daily_search_limit' => 800, 'ai_gen_limit' => 300, 'max_results_per_query' => 50, 'price' => 49.00, 'annual_price' => 490.00, 'currency' => 'USD', 'stripe_monthly_price_id' => 'price_pro_m', 'stripe_annual_price_id' => 'price_pro_a', 'is_active' => true, 'payment_gateway_required' => false, 'created_at' => $now, 'updated_at' => $now],
+        ];
+        foreach ($plans as $p) {
+            SubscriptionPlan::create($p);
+        }
+
+        Config::set('cashier.secret', 'sk_test_fake');
+        Config::set('cashier.webhook.secret', 'whsec_fake_test_secret');
+        Config::set('stripe.base_url', 'http://localhost:5173');
+        Config::set('stripe.success_url', '/credits');
+        Config::set('stripe.cancel_url', '/credits');
+        Config::set('stripe.success_url_subscription', '/plans');
+        Config::set('stripe.cancel_url_subscription', '/plans');
+    }
+
+    private function makeUser(): User
+    {
+        return User::create([
+            'first_name' => 'Stripe',
+            'last_name' => 'Tester',
+            'email' => fake()->unique()->safeEmail(),
+            'password' => bcrypt('secret'),
+            'subscription_plan_id' => SubscriptionPlan::where('slug', 'pro')->value('id'),
+            'reveal_monthly_credits' => 10,
+            'reveal_topup_credits' => 0,
+            'ai_gen_monthly_credits' => 5,
+            'ai_gen_topup_credits' => 0,
+        ]);
+    }
+
+    /**
+     * Bind a fake Stripe client onto the container as Stripe\StripeClient so
+     * Cashier::stripe()->checkout->sessions->create() resolves to our fake and
+     * no real network call happens. Captures the params passed to create().
+     */
+    private function fakeStripeClient(?\stdClass $session = null): array
+    {
+        $session = $session ?? (object) ['url' => 'https://checkout.stripe.com/c/pay/test_123', 'id' => 'cs_test_123'];
+
+        $captured = [];
+        $sessions = new class($captured, $session) {
+            public array $captured;
+            public object $session;
+
+            public function __construct(array &$captured, object $session)
+            {
+                $this->captured = &$captured;
+                $this->session = $session;
+            }
+
+            public function create(array $params): object
+            {
+                $this->captured[] = $params;
+
+                return $this->session;
+            }
+        };
+
+        $checkout = (object) ['sessions' => $sessions];
+        $client = new class($checkout) {
+            public object $checkout;
+
+            public function __construct(object $checkout)
+            {
+                $this->checkout = $checkout;
+            }
+        };
+
+        return ['client' => $client, 'captured' => &$sessions->captured];
+    }
+
+    // ---- Checkout creation: top-up ----------------------------------------
+
+    public function test_topup_gateway_package_creates_checkout_and_does_not_credit(): void
+    {
+        $user = $this->makeUser();
+        $package = TopupPackage::create([
+            'name' => 'Reveal 100',
+            'credits' => 100,
+            'wallet' => 'reveal',
+            'price' => 39.00,
+            'stripe_price_id' => 'price_reveal_100',
+            'payment_gateway_required' => true,
+            'is_active' => true,
+        ]);
+
+        $fake = $this->fakeStripeClient();
+        $service = new TopUpService($fake['client']);
+
+        $result = $service->purchase($user->id, $package->id);
+
+        $this->assertFalse($result['applied']);
+        $this->assertTrue($result['payment_required']);
+        $this->assertSame('https://checkout.stripe.com/c/pay/test_123', $result['stripe_checkout_url']);
+
+        $params = $fake['captured'][0];
+        $this->assertSame('payment', $params['mode']);
+        $this->assertSame('price_reveal_100', $params['line_items'][0]['price']);
+        $this->assertSame('1', $params['metadata']['user_id']);
+        $this->assertSame((string) $package->id, $params['metadata']['package_id']);
+        $this->assertStringContainsString('/credits', $params['success_url']);
+        $this->assertStringContainsString('/credits', $params['cancel_url']);
+
+        // No direct credit and no ledger row.
+        $user->refresh();
+        $this->assertSame(0, $user->reveal_topup_credits);
+        $this->assertDatabaseCount('credit_transactions', 0);
+    }
+
+    // ---- Checkout creation: subscription ----------------------------------
+
+    public function test_subscription_gateway_plan_creates_monthly_checkout(): void
+    {
+        $user = $this->makeUser();
+        $starter = SubscriptionPlan::where('slug', 'starter')->first();
+
+        $fake = $this->fakeStripeClient();
+        $service = new SubscriptionService($fake['client']);
+
+        $result = $service->subscribe($user, $starter, 'monthly');
+
+        $this->assertFalse($result['applied']);
+        $this->assertTrue($result['payment_required']);
+        $this->assertSame('https://checkout.stripe.com/c/pay/test_123', $result['stripe_checkout_url']);
+
+        $params = $fake['captured'][0];
+        $this->assertSame('subscription', $params['mode']);
+        $this->assertSame('price_start_m', $params['line_items'][0]['price']);
+        $this->assertSame((string) $user->id, $params['metadata']['user_id']);
+        $this->assertSame((string) $starter->id, $params['metadata']['plan_id']);
+        $this->assertSame('monthly', $params['metadata']['billing']);
+        $this->assertStringContainsString('/plans', $params['success_url']);
+    }
+
+    public function test_subscription_gateway_plan_uses_annual_price_when_requested(): void
+    {
+        $user = $this->makeUser();
+        $starter = SubscriptionPlan::where('slug', 'starter')->first();
+
+        $fake = $this->fakeStripeClient();
+        $service = new SubscriptionService($fake['client']);
+
+        $service->subscribe($user, $starter, 'annual');
+
+        $params = $fake['captured'][0];
+        $this->assertSame('price_start_a', $params['line_items'][0]['price']);
+        $this->assertSame('annual', $params['metadata']['billing']);
+    }
+
+    // ---- Webhook: top-up fulfillment --------------------------------------
+
+    private function signedPayload(array $eventBody): array
+    {
+        $payload = json_encode($eventBody);
+        $secret = Config::get('cashier.webhook.secret');
+        $time = time();
+        // verifyHeader signs "{timestamp}.{payload}" — use ONE timestamp for
+        // both the header and the signed payload.
+        $signature = $this->rawSignature($time . '.' . $payload, $secret);
+        $header = "t={$time},v1={$signature}";
+
+        return ['payload' => $payload, 'header' => $header];
+    }
+
+    private function postRaw(string $uri, string $payload, string $header)
+    {
+        return $this->call('POST', $uri, [], [], [], [
+            'HTTP_Stripe-Signature' => $header,
+            'CONTENT_TYPE' => 'application/json',
+        ], $payload);
+    }
+
+    /**
+     * Pure HMAC-SHA256 of the given already-signed payload (which must include
+     * the "{timestamp}." prefix exactly as WebhookSignature::verifyHeader uses).
+     */
+    private function rawSignature(string $signedPayload, string $secret): string
+    {
+        $ref = new \ReflectionMethod(\Stripe\WebhookSignature::class, 'computeSignature');
+        $ref->setAccessible(true);
+
+        return $ref->invoke(null, $signedPayload, $secret);
+    }
+
+    public function test_webhook_topup_completed_applies_credits(): void
+    {
+        $user = $this->makeUser();
+        $package = TopupPackage::create([
+            'name' => 'Reveal 100',
+            'credits' => 100,
+            'wallet' => 'reveal',
+            'price' => 39.00,
+            'stripe_price_id' => 'price_reveal_100',
+            'payment_gateway_required' => true,
+            'is_active' => true,
+        ]);
+
+        $event = [
+            'id' => 'evt_test_1',
+            'object' => 'event',
+            'type' => 'checkout.session.completed',
+            'data' => [
+                'object' => [
+                    'id' => 'cs_test_123',
+                    'object' => 'checkout.session',
+                    'metadata' => [
+                        'user_id' => (string) $user->id,
+                        'package_id' => (string) $package->id,
+                    ],
+                ],
+            ],
+        ];
+
+        $signed = $this->signedPayload($event);
+        $payload = $signed['payload'];
+        $header = $signed['header'];
+
+        $this->postRaw('/api/stripe/webhook', $payload, $header)->assertOk();
+
+        $user->refresh();
+        $this->assertSame(100, $user->reveal_topup_credits);
+        $this->assertDatabaseHas('credit_transactions', [
+            'user_id' => $user->id,
+            'type' => 'reveal_topup_credit',
+            'amount' => 100,
+        ]);
+    }
+
+    public function test_webhook_subscription_completed_assigns_plan(): void
+    {
+        $user = $this->makeUser();
+        $starter = SubscriptionPlan::where('slug', 'starter')->first();
+
+        $event = [
+            'id' => 'evt_test_2',
+            'object' => 'event',
+            'type' => 'checkout.session.completed',
+            'data' => [
+                'object' => [
+                    'id' => 'cs_test_456',
+                    'object' => 'checkout.session',
+                    'metadata' => [
+                        'user_id' => (string) $user->id,
+                        'plan_id' => (string) $starter->id,
+                    ],
+                ],
+            ],
+        ];
+
+        $signed = $this->signedPayload($event);
+        $payload = $signed['payload'];
+        $header = $signed['header'];
+
+        $this->postRaw('/api/stripe/webhook', $payload, $header)->assertOk();
+
+        $user->refresh();
+        $this->assertSame($starter->id, $user->subscription_plan_id);
+        $this->assertSame(300, $user->reveal_monthly_credits);
+        $this->assertSame(100, $user->ai_gen_monthly_credits);
+    }
+
+    public function test_webhook_invalid_signature_returns_400(): void
+    {
+        $user = $this->makeUser();
+
+        $event = [
+            'id' => 'evt_test_3',
+            'object' => 'event',
+            'type' => 'checkout.session.completed',
+            'data' => ['object' => ['id' => 'cs_x', 'object' => 'checkout.session', 'metadata' => []]],
+        ];
+        $payload = json_encode($event);
+
+        $this->postRaw('/api/stripe/webhook', $payload, 't=1234567890,v1=totally_wrong')->assertStatus(400);
+
+        // Nothing applied.
+        $user->refresh();
+        $this->assertSame(0, $user->reveal_topup_credits);
+    }
+}

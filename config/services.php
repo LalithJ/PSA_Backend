@@ -35,4 +35,19 @@ return [
         ],
     ],
 
+    'deepseek' => [
+        'api_key' => env('DEEPSEEK_API_KEY'),
+        'base_url' => env('DEEPSEEK_BASE_URL', 'https://api.deepseek.com'),
+        'model' => env('DEEPSEEK_MODEL', 'deepseek-v4-flash'),
+        'timeout' => env('DEEPSEEK_TIMEOUT', 60),
+        'max_tokens' => env('DEEPSEEK_MAX_TOKENS', 500),
+        // 0 = thinking disabled (default, cheap plain text), 1 = thinking enabled.
+        'thinking' => filter_var(env('DEEPSEEK_THINKING', 0), FILTER_VALIDATE_BOOLEAN),
+    ],
+
+    'ai' => [
+        // Selects the concrete AIProvider implementation. Defaults to DeepSeek.
+        'provider' => env('AI_PROVIDER', 'deepseek'),
+    ],
+
 ];

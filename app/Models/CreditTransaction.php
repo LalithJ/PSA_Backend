@@ -10,9 +10,9 @@ class CreditTransaction extends Model
     protected $fillable = [
         'user_id',
         'amount',
-        'type',        // enum: 'monthly', 'topup'
+        'type',        // enum: 'reveal_monthly_credit', 'reveal_topup_credit', 'reveal_credit_deduction', 'reveal_credit_refund', 'ai_gen_monthly_credit', 'ai_gen_topup_credit', 'ai_gen_credit_deduction', 'ai_gen_credit_refund'
         'description',
-        'reference_id' // Useful for linking to a Stripe Session or a specific Search ID
+        'reference_id' // Useful for linking to a Stripe Session, Person ID, or GeneratedMessage ID
     ];
 
     protected $casts = [

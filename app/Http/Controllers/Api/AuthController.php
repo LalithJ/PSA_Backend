@@ -8,6 +8,7 @@ use App\Models\UserProfile;
 use App\Models\SubscriptionPlan;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Validation\ValidationException;
 
@@ -22,30 +23,41 @@ class AuthController extends Controller
             'last_name' => 'required|string'
         ]);
 
-        // 1. Ensure free plan exists
-        $freePlan = SubscriptionPlan::where('slug', 'free')->first();
+        // New accounts default to the lowest active paid tier (Starter).
+        // The legacy 'free' plan was removed (2026_08_10_000006 reset the catalog
+        // to Starter / Pro / Enterprise only), so there is no dependency on it here.
+        $starter = SubscriptionPlan::where('slug', 'starter')->first();
 
-if (!$freePlan) {
-    return response()->json([
-        'message' => 'Free plan is not configured'
-    ], 500);
-}
+        if (!$starter) {
+            return response()->json([
+                'message' => 'Starter plan is not configured'
+            ], 500);
+        }
 
-        // 2. Create user
-        $user = User::create([
-            'first_name' => $data['first_name'],
-            'last_name' => $data['last_name'],
-            'email' => $data['email'],
-            'password' => Hash::make($data['password']),
-            'subscription_plan_id' => $freePlan->id,
-            'monthly_credits' => $freePlan->monthly_credits,
-            'topup_credits' => 0,
-        ]);
+        // Assign the Starter plan to the new account. Initial account creation is
+        // NOT a subscription purchase (that path is SubscriptionService::subscribe
+        // + the payment_gateway_required flag). A fresh account's default plan
+        // disposition is intentional regardless of that flag, so we assign directly.
+        $user = DB::transaction(function () use ($data, $starter) {
+            $user = User::create([
+                'first_name' => $data['first_name'],
+                'last_name' => $data['last_name'],
+                'email' => $data['email'],
+                'password' => Hash::make($data['password']),
+                'subscription_plan_id' => $starter->id,
+                'reveal_monthly_credits' => $starter->reveal_monthly_credits,
+                'reveal_topup_credits' => 0,
+                'ai_gen_monthly_credits' => $starter->ai_gen_limit,
+                'ai_gen_topup_credits' => 0,
+            ]);
 
-        // 3. Create profile ONCE (deterministic)
-        $user->profile()->create([
-            'last_login_at' => now(),
-        ]);
+            // Create profile ONCE (deterministic), inside the same transaction.
+            $user->profile()->create([
+                'last_login_at' => now(),
+            ]);
+
+            return $user;
+        });
 
         $token = $user->createToken('people-search-app')->plainTextToken;
 

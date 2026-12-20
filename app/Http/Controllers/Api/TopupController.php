@@ -1,0 +1,64 @@
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Http\Controllers\Controller;
+use App\Services\TopUpService;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
+use RuntimeException;
+
+/**
+ * Credit top-up endpoints for both credit wallets (reveal + AI-gen).
+ *
+ * Stripe-ready: purchase() returns an optional stripe_checkout_url for future
+ * checkout integration, while today it applies the top-up directly.
+ */
+class TopupController extends Controller
+{
+    public function __construct(private TopUpService $service)
+    {
+    }
+
+    /**
+     * GET /api/topup-packages
+     * List purchasable top-up packages. Optional ?wallet=reveal|ai_gen.
+     */
+    public function packages(Request $request): JsonResponse
+    {
+        $wallet = $request->query('wallet');
+
+        return response()->json([
+            'packages' => $this->service->packages(is_string($wallet) ? $wallet : null),
+        ]);
+    }
+
+    /**
+     * POST /api/topup/purchase
+     * Purchase a top-up package + add credits to the selected wallet.
+     *
+     * Body: { package_id: int }
+     */
+    public function purchase(Request $request): JsonResponse
+    {
+        $user = $request->user();
+
+        $validated = $request->validate([
+            'package_id' => ['required', 'integer'],
+        ]);
+
+        try {
+            $result = $this->service->purchase($user->id, (int) $validated['package_id']);
+        } catch (RuntimeException $e) {
+            return response()->json([
+                'message' => $e->getMessage(),
+            ], 422);
+        }
+
+        return response()->json([
+            'success' => true,
+            'topup' => $result,
+        ], 201);
+    }
+}

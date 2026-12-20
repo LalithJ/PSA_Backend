@@ -7,13 +7,17 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
 use App\Models\SubscriptionPlan;
+use App\Services\SubscriptionService;
 
 class UserController extends Controller
 {
+    public function __construct(private SubscriptionService $subscriptions)
+    {
+    }
+
     public function updateProfile(Request $request): JsonResponse
     {
         $user = $request->user();
-
         // We validate against the User table now since names moved there in your Model
         $data = $request->validate([
             'first_name' => 'sometimes|string|max:255',
@@ -41,10 +45,40 @@ class UserController extends Controller
         ]);
     }
 
+    /**
+     * GET /api/plans
+     * List active subscription plans (DB-driven, Stripe-ready shape).
+     */
+    public function plans(): JsonResponse
+    {
+        $plans = SubscriptionPlan::where('is_active', true)
+            ->orderBy('price')
+            ->get()
+            ->map(fn (SubscriptionPlan $p) => [
+                'id' => $p->id,
+                'slug' => $p->slug,
+                'code' => $p->code,
+                'name' => $p->name,
+                'reveal_monthly_credits' => $p->reveal_monthly_credits,
+                'monthly_search_limit' => $p->monthly_search_limit,
+                'daily_search_limit' => $p->daily_search_limit,
+                'ai_gen_limit' => $p->ai_gen_limit,
+                'max_results_per_query' => $p->max_results_per_query,
+                'price_monthly' => (float) $p->price,
+                'price_annual' => (float) $p->annual_price,
+                'currency' => $p->currency,
+                'stripe_product_id' => $p->stripe_product_id,
+                'stripe_monthly_price_id' => $p->stripe_monthly_price_id,
+                'stripe_annual_price_id' => $p->stripe_annual_price_id,
+            ]);
+
+        return response()->json(['plans' => $plans]);
+    }
+
     public function updateSubscription(Request $request): JsonResponse
     {
         $data = $request->validate([
-            'plan' => 'required|in:free,starter,business',
+            'plan' => 'required|in:starter,pro,enterprise',
         ]);
 
         // Find the actual Plan ID from your subscription_plans table
@@ -52,18 +86,24 @@ class UserController extends Controller
 
         $user = $request->user();
 
-        // Update the User table with the new ID and expiry
-        $user->update([
-            'subscription_plan_id' => $planRecord->id,
-            'subscription_expires_at' => now()->addMonth(),
-            // Optional: You might want to reset monthly_credits here 
-            // based on $planRecord->monthly_credits
-            'monthly_credits' => $planRecord->monthly_credits,
-        ]);
+        $result = $this->subscriptions->subscribe($user, $planRecord);
+
+        // A plan that requires a real payment gateway is NOT applied yet — the
+        // user keeps their current plan until payment is confirmed. Preserve the
+        // existing 200 / { message, data: current-user } contract.
+        if ($result['payment_required']) {
+            return response()->json([
+                'message' => 'This plan requires a payment gateway and was not applied.',
+                'payment_required' => true,
+                'stripe_checkout_url' => $result['stripe_checkout_url'],
+                'data' => $user->load(['profile', 'plan']),
+            ]);
+        }
 
         return response()->json([
             'message' => 'Subscription updated successfully',
-            'data' => $user->load(['profile', 'plan'])
+            'payment_required' => false,
+            'data' => $result['user'],
         ]);
     }
 }

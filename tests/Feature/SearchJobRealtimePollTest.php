@@ -1,0 +1,359 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\SearchJob;
+use App\Models\SearchProviderAttempt;
+use App\Models\User;
+use App\Services\PromotedDataImporter;
+use App\Services\SearchJobs\SearchJobRunner;
+use App\Services\SearchJobs\ProviderJobNotFoundException;
+use App\Services\SearchJobs\SearchProviderContract;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Str;
+use Tests\TestCase;
+
+/**
+ * SearchJobRunner real-time behavior (L4 targeted fix):
+ *
+ * The runner is the unit the 3s poll hits (via SearchJobController::show ->
+ * finalizeIfReady) and the 1-minute reconciler both call. Requirements:
+ *  1. A non-terminal job poll returns FRESH live progress (runs provider status).
+ *  2. The moment the provider reports native "completed", the job is promoted
+ *     (importer) + marked succeeded + active_fingerprint released in the SAME
+ *     call — no waiting for the next reconciler tick.
+ *  3. Overlap-safe: when a racing poll + reconciler both observe "completed",
+ *     exactly ONE wins the import; the loser no-ops (importer called once).
+ *
+ * Schema is hand-built (house convention) so no migration/collision with the
+ * shared test DB. Fakes are injected for provider + importer to isolate logic.
+ */
+class SearchJobRealtimePollTest extends TestCase
+{
+    use RefreshDatabase {
+        refreshDatabase as protected baseRefresh;
+    }
+
+    protected function refreshDatabase(): void
+    {
+        // schema created in setUp()
+    }
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        Schema::disableForeignKeyConstraints();
+
+        foreach ([
+            'personal_access_tokens',
+            'search_job_subscribers',
+            'search_provider_attempts',
+            'search_jobs',
+            'users',
+            'subscription_plans',
+        ] as $t) {
+            Schema::dropIfExists($t);
+        }
+        Schema::enableForeignKeyConstraints();
+
+        Schema::create('subscription_plans', function ($t) {
+            $t->id();
+            $t->string('slug')->unique();
+        });
+
+        Schema::create('users', function ($t) {
+            $t->id();
+            $t->string('name')->nullable();
+            $t->string('email')->unique();
+            $t->string('password');
+            $t->foreignId('subscription_plan_id')->nullable();
+            $t->integer('reveal_monthly_credits')->default(0);
+            $t->integer('reveal_topup_credits')->default(0);
+            $t->integer('ai_gen_monthly_credits')->default(0);
+            $t->integer('ai_gen_topup_credits')->default(0);
+            $t->timestamps();
+        });
+
+        Schema::create('personal_access_tokens', function ($t) {
+            $t->id();
+            $t->morphs('tokenable');
+            $t->string('name');
+            $t->string('token', 64)->unique();
+            $t->text('abilities')->nullable();
+            $t->timestamp('last_used_at')->nullable();
+            $t->timestamp('expires_at')->nullable();
+            $t->timestamps();
+        });
+
+        Schema::create('search_jobs', function ($t) {
+            $t->char('uuid', 36)->primary();
+            $t->unsignedBigInteger('user_id');
+            $t->string('name')->nullable();
+            $t->string('title')->nullable();
+            $t->string('company')->nullable();
+            $t->string('location')->nullable();
+            $t->string('fingerprint', 64)->nullable();
+            $t->string('active_fingerprint', 64)->nullable();
+            $t->unique('active_fingerprint');
+            $t->enum('status', [
+                'pending', 'running', 'succeeded', 'no_results',
+                'failed', 'timed_out', 'cancelled', 'superseded',
+            ])->default('pending');
+            $t->smallInteger('progress')->default(0);
+            $t->string('current_provider')->nullable();
+            $t->unsignedBigInteger('current_attempt_id')->nullable();
+            $t->string('current_message')->nullable();
+            $t->integer('result_count')->default(0);
+            $t->string('search_type')->default('people');
+            $t->json('search_params')->nullable();
+            $t->text('error_summary')->nullable();
+            $t->timestamp('started_at')->nullable();
+            $t->timestamp('completed_at')->nullable();
+            $t->timestamps();
+        });
+
+        Schema::create('search_provider_attempts', function ($t) {
+            $t->id();
+            $t->char('search_job_uuid', 36);
+            $t->string('provider');
+            $t->unsignedSmallInteger('sequence')->default(1);
+            $t->string('status')->default('pending');
+            $t->string('outcome')->nullable();
+            $t->string('provider_reference')->nullable();
+            $t->unique('provider_reference');
+            $t->string('idempotency_key')->nullable();
+            $t->unique('idempotency_key');
+            $t->integer('progress')->default(0);
+            $t->integer('usable_results_count')->default(0);
+            $t->timestamp('started_at')->nullable();
+            $t->timestamp('completed_at')->nullable();
+            $t->timestamp('last_synced_at')->nullable();
+            $t->string('error_code')->nullable();
+            $t->text('error_message')->nullable();
+            $t->json('metadata')->nullable();
+            $t->timestamps();
+        });
+
+        Schema::create('search_job_subscribers', function ($t) {
+            $t->id();
+            $t->char('search_job_uuid', 36);
+            $t->unsignedBigInteger('user_id');
+            $t->unique(['search_job_uuid', 'user_id']);
+            $t->timestamps();
+        });
+    }
+
+    private function makeJob(User $user, string $status = SearchJob::STATUS_RUNNING, int $progress = 40): SearchJob
+    {
+        $job = new SearchJob();
+        $job->uuid = (string) Str::uuid();
+        $job->user_id = $user->id;
+        $job->name = 'Wasim';
+        $job->active_fingerprint = hash('sha256', 'a'.(string) Str::uuid());
+        $job->status = $status;
+        $job->progress = $progress;
+        $job->save();
+
+        $attempt = new SearchProviderAttempt();
+        $attempt->search_job_uuid = $job->uuid;
+        $attempt->provider = 'own_api';
+        $attempt->sequence = 1;
+        $attempt->status = 'running';
+        $attempt->idempotency_key = (string) Str::uuid();
+        $attempt->provider_reference = 'ref-'.substr($job->uuid, 0, 8);
+        $attempt->save();
+
+        $job->update(['current_attempt_id' => $attempt->id]);
+
+        return $job->fresh();
+    }
+
+    /** Fake provider: scripted native states by reference. */
+    private function fakeProvider(array $script): SearchProviderContract
+    {
+        return new class($script) implements SearchProviderContract {
+            public function __construct(public array $script)
+            {
+            }
+
+            public function start(array $criteria, string $idempotencyKey): array
+            {
+                return ['providerReference' => 'x', 'state' => 'queued'];
+            }
+
+            public function status(string $ref): array
+            {
+                $s = $this->script['status'] ?? [];
+                return [
+                    'state' => $s['state'] ?? 'pending',
+                    'progress' => $s['progress'] ?? 0,
+                ];
+            }
+
+            public function results(string $ref): array
+            {
+                return $this->script['results'] ?? [];
+            }
+
+            public function acknowledge(string $ref): array
+            {
+                return ['reference' => $ref, 'acknowledged' => true];
+            }
+        };
+    }
+
+    /** Counting fake importer via Mockery. */
+    private function fakeImporter(int &$calls): PromotedDataImporter
+    {
+        $importer = \Mockery::mock(PromotedDataImporter::class);
+        $importer->shouldReceive('importResults')
+            ->andReturnUsing(function (array $records) use (&$calls) {
+                $calls++;
+                return count($records);
+            });
+        return $importer;
+    }
+
+    private function user(): User
+    {
+        return User::create([
+            'email' => fake()->unique()->safeEmail(),
+            'password' => bcrypt('password'),
+            'name' => 'Test User',
+        ]);
+    }
+
+    public function test_pending_job_syncs_live_progress(): void
+    {
+        $user = $this->user();
+        $job = $this->makeJob($user, SearchJob::STATUS_RUNNING, 10);
+        $ref = $job->attempts()->first()->provider_reference;
+
+        $provider = $this->fakeProvider(['status' => ['state' => 'processing', 'progress' => 66]]);
+        $importerCalls = 0;
+        $importer = $this->fakeImporter($importerCalls);
+        $runner = new SearchJobRunner($provider, $importer);
+
+        $out = $runner->runJob($job->uuid);
+
+        $job->refresh();
+        $this->assertSame(SearchJob::STATUS_RUNNING, $job->status);
+        $this->assertSame(66, (int) $job->progress);
+        $this->assertSame(0, $importerCalls);
+        $this->assertArrayNotHasKey('already', $out);
+    }
+
+    public function test_transient_provider_error_keeps_job_running_and_fingerprint_intact(): void
+    {
+        $user = $this->user();
+        $job = $this->makeJob($user, SearchJob::STATUS_RUNNING, 40);
+        $provider = \Mockery::mock(SearchProviderContract::class);
+        $provider->shouldReceive('status')->once()
+            ->andThrow(new \RuntimeException('status failed: 500'));
+        $calls = 0;
+
+        $out = (new SearchJobRunner($provider, $this->fakeImporter($calls)))->runJob($job->uuid);
+        $fresh = SearchJob::query()->where('uuid', $job->uuid)->firstOrFail();
+
+        $this->assertSame(SearchJob::STATUS_RUNNING, $fresh->status);
+        $this->assertNotNull($fresh->active_fingerprint);
+        $this->assertNull($fresh->completed_at);
+        $this->assertSame('provider_unavailable', $out['note'] ?? null);
+    }
+
+    public function test_missing_provider_job_fails_and_releases_fingerprint_in_database(): void
+    {
+        $user = $this->user();
+        $job = $this->makeJob($user, SearchJob::STATUS_RUNNING, 40);
+        $provider = \Mockery::mock(SearchProviderContract::class);
+        $provider->shouldReceive('status')->once()
+            ->andThrow(new ProviderJobNotFoundException('ref-dead'));
+        $calls = 0;
+
+        (new SearchJobRunner($provider, $this->fakeImporter($calls)))->runJob($job->uuid);
+        $fresh = SearchJob::query()->where('uuid', $job->uuid)->firstOrFail();
+
+        $this->assertSame(SearchJob::STATUS_FAILED, $fresh->status);
+        $this->assertNull($fresh->active_fingerprint);
+        $this->assertNotNull($fresh->completed_at);
+    }
+
+    public function test_results_404_after_completed_fails_and_releases_fingerprint(): void
+    {
+        // The job reported `completed` on status, but /results 404s (vanished between
+        // the two calls). This is TERMINAL - not a transient that keeps the job running.
+        $user = $this->user();
+        $job = $this->makeJob($user, SearchJob::STATUS_RUNNING, 40);
+        $provider = \Mockery::mock(SearchProviderContract::class);
+        $provider->shouldReceive('status')->once()
+            ->andReturn(['state' => 'completed', 'progress' => 100]);
+        $provider->shouldReceive('results')->once()
+            ->andThrow(new ProviderJobNotFoundException('ref-dead'));
+        $calls = 0;
+
+        (new SearchJobRunner($provider, $this->fakeImporter($calls)))->runJob($job->uuid);
+        $fresh = SearchJob::query()->where('uuid', $job->uuid)->firstOrFail();
+
+        $this->assertSame(SearchJob::STATUS_FAILED, $fresh->status);
+        $this->assertNull($fresh->active_fingerprint);
+        $this->assertNotNull($fresh->completed_at);
+        $this->assertSame(0, $calls, 'importer must not run when results 404s');
+    }
+
+    public function test_completed_job_finalizes_once_and_releases_fingerprint(): void
+    {
+        $user = $this->user();
+        $job = $this->makeJob($user, SearchJob::STATUS_RUNNING, 95);
+        $ref = $job->attempts()->first()->provider_reference;
+
+        $provider = $this->fakeProvider([
+            'status' => ['state' => 'completed', 'progress' => 100],
+            'results' => [['sourceRecordId' => 'u1', 'promoted_data' => ['people' => ['id' => 'p-1']]]],
+        ]);
+        $importerCalls = 0;
+        $runner = new SearchJobRunner($provider, $this->fakeImporter($importerCalls));
+
+        // First call finalizes.
+        $out = $runner->runJob($job->uuid);
+
+        $this->assertSame(SearchJob::STATUS_SUCCEEDED, $out['status']);
+        $this->assertSame(1, $importerCalls);
+
+        $job->refresh();
+        $this->assertSame(SearchJob::STATUS_SUCCEEDED, $job->status);
+        $this->assertNull($job->active_fingerprint);
+
+        // Second (racing) call no-ops — importer NOT called again.
+        $out2 = $runner->runJob($job->uuid);
+        $this->assertSame('succeeded', $out2['status']);
+        $this->assertSame(1, $importerCalls);
+    }
+
+    /**
+     * 7a: SearchJobService stores the Python service's `job_uuid` in
+     * search_provider_attempts.provider_reference (owner decision: option A).
+     * The real PythonProviderServiceClient is driven via Http::fake(); no live
+     * service, no live network. search_jobs is NOT touched (no provider_reference col).
+     */
+    public function test_create_attempt_stores_python_job_uuid_in_provider_reference(): void
+    {
+        $base = (string) config('searchjobs.provider_service_base_url');
+        \Illuminate\Support\Facades\Http::fake([
+            $base . '/internal/jobs' => \Illuminate\Support\Facades\Http::response(['job_uuid' => 'py-uuid-777'], 202),
+        ]);
+
+        $user = $this->user();
+        $service = new \App\Services\SearchJobs\SearchJobService(new \App\Services\SearchJobs\PythonProviderServiceClient());
+
+        $result = $service->findOrCreate($user, ['name' => 'Eoghan Mccabe']);
+        $job = SearchJob::query()->where('uuid', $result['jobUuid'])->firstOrFail();
+
+        $ref = $job->attempts()->first()->provider_reference;
+        $this->assertSame('py-uuid-777', $ref);
+
+        // The reference is stored on the ATTEMPT, not on search_jobs.
+        $this->assertFalse(\Illuminate\Support\Facades\Schema::hasColumn('search_jobs', 'provider_reference'));
+    }
+}

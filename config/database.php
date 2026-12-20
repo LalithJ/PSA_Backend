@@ -48,7 +48,12 @@ return [
             'url' => env('DB_URL'),
             'host' => env('DB_HOST', '127.0.0.1'),
             'port' => env('DB_PORT', '3306'),
-            'database' => env('DB_DATABASE', 'laravel'),
+            // TEST-SAFETY: never allow tests to touch the real DB. When running
+            // under APP_ENV=testing, force an ISOLATED database so RefreshDatabase
+            // / schema teardown cannot wipe dev/production data.
+            'database' => env('APP_ENV') === 'testing'
+                ? env('DB_TEST_DATABASE', 'people_search_gui_test')
+                : env('DB_DATABASE', 'laravel'),
             'username' => env('DB_USERNAME', 'root'),
             'password' => env('DB_PASSWORD', ''),
             'unix_socket' => env('DB_SOCKET', ''),
@@ -68,7 +73,10 @@ return [
             'url' => env('DB_URL'),
             'host' => env('DB_HOST', '127.0.0.1'),
             'port' => env('DB_PORT', '3306'),
-            'database' => env('DB_DATABASE', 'laravel'),
+            // TEST-SAFETY: see mysql block above.
+            'database' => env('APP_ENV') === 'testing'
+                ? env('DB_TEST_DATABASE', 'people_search_gui_test')
+                : env('DB_DATABASE', 'laravel'),
             'username' => env('DB_USERNAME', 'root'),
             'password' => env('DB_PASSWORD', ''),
             'unix_socket' => env('DB_SOCKET', ''),
