@@ -301,4 +301,50 @@ class SearchJobServiceDedupTest extends TestCase
         $this->assertSame(1, $calls, 'provider called exactly once');
         $this->assertSame(1, SearchProviderAttempt::count(), 'one attempt recorded');
     }
+
+    /** (5) H2: a provider start() failure must not poison the permanent dedup. */
+    public function test_start_failure_removes_orphan_job_so_query_can_run_again(): void
+    {
+        $user = $this->makeUser('fail@example.com');
+
+        $failing = new class implements SearchProviderContract {
+            public function start(array $criteria, string $idempotencyKey): array
+            {
+                throw new \RuntimeException('provider down');
+            }
+
+            public function status(string $ref): array
+            {
+                return ['state' => 'pending'];
+            }
+
+            public function results(string $ref): array
+            {
+                return [];
+            }
+
+            public function acknowledge(string $providerReference): array
+            {
+                return [];
+            }
+        };
+
+        try {
+            (new SearchJobService($failing))->findOrCreate($user, ['name' => 'retryable']);
+            $this->fail('expected start() failure to propagate');
+        } catch (\RuntimeException $e) {
+            $this->assertSame('provider down', $e->getMessage());
+        }
+
+        $this->assertSame(0, SearchJob::count(), 'orphaned job row must be removed');
+        $this->assertSame(0, SearchProviderAttempt::count(), 'attempt row must be removed');
+
+        // The same query must be able to create a fresh job.
+        $calls = 0;
+        $res = (new SearchJobService($this->spyProvider($calls)))->findOrCreate($user, ['name' => 'retryable']);
+
+        $this->assertFalse($res['reused'], 'must not reuse a dead job');
+        $this->assertSame(1, $calls);
+        $this->assertSame(1, SearchJob::count());
+    }
 }

@@ -143,7 +143,17 @@ class SearchJobService
         $job->current_attempt_id = $attempt->id;
         $job->save();
 
-        $resp = $this->provider->start($job->search_params ?? [], $idem);
+        try {
+            $resp = $this->provider->start($job->search_params ?? [], $idem);
+        } catch (\Throwable $e) {
+            // The job never started. Remove the row so the permanent all-status
+            // fingerprint dedup cannot reuse a dead job forever (H2).
+            $attempt->delete();
+            $job->delete();
+
+            throw $e;
+        }
+
         $attempt->provider_reference = $resp['providerReference'] ?? null;
         $attempt->save();
     }

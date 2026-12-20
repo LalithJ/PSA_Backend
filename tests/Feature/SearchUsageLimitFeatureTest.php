@@ -83,6 +83,7 @@ class SearchUsageLimitFeatureTest extends TestCase
             $t->string('person_id');
             $t->string('company')->nullable();
             $t->string('position')->nullable();
+            $t->boolean('current')->default(false);
             $t->timestamps();
         });
 
@@ -90,6 +91,7 @@ class SearchUsageLimitFeatureTest extends TestCase
             $t->string('id')->primary();
             $t->string('person_id');
             $t->string('institution')->nullable();
+            $t->date('start_date')->nullable();
             $t->timestamps();
         });
 

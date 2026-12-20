@@ -91,6 +91,8 @@ class SearchLimitFeatureTest extends TestCase
             $t->string('institution')->nullable();
             $t->string('degree')->nullable();
             $t->string('field')->nullable();
+            $t->date('start_date')->nullable();
+            $t->date('end_date')->nullable();
             $t->timestamps();
         });
 
@@ -367,5 +369,37 @@ class SearchLimitFeatureTest extends TestCase
             ->assertOk()
             ->assertJsonCount(2, 'results')
             ->assertJsonPath('meta.total', 2);
+    }
+
+    public function test_short_codes_match_both_country_and_us_state_interpretations(): void
+    {
+        $user = $this->userOn('starter');
+
+        foreach ([
+            ['person-in-india', 'Mumbai, India', 'IN'],
+            ['person-in-indiana', 'Indianapolis, Indiana, United States', 'US'],
+            ['person-de-germany', 'Berlin, Germany', 'DE'],
+            ['person-de-delaware', 'Wilmington, Delaware, United States', 'US'],
+        ] as [$id, $location, $countryCode]) {
+            Person::create([
+                'id' => $id,
+                'first_name' => 'Location',
+                'last_name' => 'Test',
+                'company' => 'Acme Ltd',
+                'position' => 'Engineer',
+                'location' => $location,
+                'country_code' => $countryCode,
+            ]);
+        }
+
+        // 'in' must match India AND Indiana (state table must not shadow the country).
+        $this->search($user, ['company' => '', 'location' => 'in'])
+            ->assertOk()
+            ->assertJsonCount(2, 'results');
+
+        // 'de' must match Germany AND Delaware.
+        $this->search($user, ['company' => '', 'location' => 'de'])
+            ->assertOk()
+            ->assertJsonCount(2, 'results');
     }
 }

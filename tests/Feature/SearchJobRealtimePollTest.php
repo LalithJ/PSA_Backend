@@ -332,6 +332,40 @@ class SearchJobRealtimePollTest extends TestCase
     }
 
     /**
+     * H3: provider HTTP calls (results + acknowledge) must run OUTSIDE the DB
+     * transaction/lock, so a slow provider cannot hold a row lock for 30s.
+     */
+    public function test_provider_http_calls_run_outside_db_transaction(): void
+    {
+        $user = $this->user();
+        $job = $this->makeJob($user, SearchJob::STATUS_RUNNING, 95);
+
+        $levels = [];
+        $provider = \Mockery::mock(SearchProviderContract::class);
+        $provider->shouldReceive('status')->once()
+            ->andReturn(['state' => 'completed', 'progress' => 100]);
+        $provider->shouldReceive('results')->once()
+            ->andReturnUsing(function () use (&$levels) {
+                $levels['results'] = \DB::transactionLevel();
+
+                return [['sourceRecordId' => 'u1', 'promoted_data' => ['people' => ['id' => 'p-1']]]];
+            });
+        $provider->shouldReceive('acknowledge')->once()
+            ->andReturnUsing(function () use (&$levels) {
+                $levels['acknowledge'] = \DB::transactionLevel();
+
+                return ['acknowledged' => true];
+            });
+        $importerCalls = 0;
+
+        (new SearchJobRunner($provider, $this->fakeImporter($importerCalls)))->runJob($job->uuid);
+
+        $this->assertSame(1, $importerCalls);
+        $this->assertSame(0, $levels['results'] ?? null, 'results() must run outside any DB transaction');
+        $this->assertSame(0, $levels['acknowledge'] ?? null, 'acknowledge() must run outside any DB transaction');
+    }
+
+    /**
      * 7a: SearchJobService stores the Python service's `job_uuid` in
      * search_provider_attempts.provider_reference (owner decision: option A).
      * The real PythonProviderServiceClient is driven via Http::fake(); no live

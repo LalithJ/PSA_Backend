@@ -48,10 +48,13 @@ class EmailScraperJob extends Model
     }
 
     /**
-     * Get the leads associated with this scraper job.
+     * Get the leads associated with this email scraper job.
+     *
+     * Leads are keyed by job_uuid (not scraper_job_id, which references the
+     * separate scraper_jobs table).
      */
     public function leads()
     {
-        return $this->hasMany(Lead::class, 'scraper_job_id');
+        return $this->hasMany(Lead::class, 'job_uuid', 'job_uuid');
     }
 }

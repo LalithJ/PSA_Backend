@@ -206,4 +206,70 @@ class ExportFeatureTest extends TestCase
         Storage::disk('local')->assertMissing($old->file_path);
         Storage::disk('local')->assertExists($fresh->file_path);
     }
+
+    public function test_index_lists_only_own_exports(): void
+    {
+        $owner = $this->makeUser();
+        $other = $this->makeUser();
+        $mine = $this->makeExport($owner);
+        $this->makeExport($other);
+
+        $this->actingAs($owner, 'sanctum')
+            ->getJson('/api/exports')
+            ->assertOk()
+            ->assertJsonCount(1, 'exports')
+            ->assertJsonPath('exports.0.id', $mine->id)
+            ->assertJsonPath('exports.0.downloadUrl', $mine->download_url);
+    }
+
+    public function test_export_requires_data_and_valid_format(): void
+    {
+        $user = $this->makeUser();
+
+        $this->actingAs($user, 'sanctum')
+            ->postJson('/api/exports', ['format' => 'csv', 'data' => []])
+            ->assertStatus(422);
+
+        $this->actingAs($user, 'sanctum')
+            ->postJson('/api/exports', [
+                'format' => 'exe',
+                'data' => [['person' => ['firstName' => 'A', 'lastName' => 'B']]],
+            ])
+            ->assertStatus(422);
+    }
+
+    public function test_export_neutralises_spreadsheet_formula_injection(): void
+    {
+        $user = $this->makeUser();
+
+        $payload = [
+            'format' => 'csv',
+            'options' => ['includeBio' => true],
+            'data' => [[
+                'person' => [
+                    'firstName' => '=HYPERLINK("http://evil.example")',
+                    'lastName' => 'X',
+                    'bio' => '+SUM(A1:A2)',
+                ],
+            ]],
+        ];
+
+        $response = $this->actingAs($user, 'sanctum')
+            ->postJson('/api/exports', $payload)
+            ->assertOk();
+
+        $export = ExportRequest::findOrFail($response->json('id'));
+        $content = Storage::disk('local')->get($export->file_path);
+
+        $this->assertStringContainsString("'=HYPERLINK", $content);
+        $this->assertStringContainsString("'+SUM", $content);
+    }
+
+    public function test_retired_connection_routes_are_not_registered(): void
+    {
+        $user = $this->makeUser();
+
+        $this->actingAs($user, 'sanctum')->getJson('/api/connections')->assertStatus(404);
+        $this->actingAs($user, 'sanctum')->getJson('/api/people/suggestions/connections')->assertStatus(404);
+    }
 }

@@ -139,18 +139,92 @@ class SearchJobRunner
     /**
      * The scraper completed this job: download, import, ack, finalize.
      *
-     * Overlap-safe: serialized on a per-row DB lock so that when the 3s browser
-     * poll and the 1-minute reconciler tick both observe "completed" at the same
-     * moment only ONE performs the import; the other re-checks inside the lock,
-     * sees the job already terminal, and no-ops. The importer is additionally
-     * idempotent as a backstop.
+     * Provider HTTP calls happen OUTSIDE the DB transaction/lock so a slow
+     * provider (up to the 30s timeout) cannot hold a row lock and starve the
+     * connection pool (H3):
+     *   1. fetch results (HTTP),
+     *   2. short transaction: lock the job row, re-check terminal, import, finalize,
+     *   3. ack (HTTP).
+     *
+     * Overlap-safe: serialized on the per-row lock in step 2 so only ONE
+     * finalizer imports; a racer that fetches concurrently re-checks inside the
+     * lock, sees the job already terminal, and no-ops. The importer is
+     * additionally idempotent as a backstop.
      */
     protected function consumeCompleted(SearchJob $job, ?SearchProviderAttempt $attempt, string $ref): array
     {
-        return DB::transaction(function () use ($job, $attempt, $ref) {
-            // Serialize concurrent finalizers on this job's row lock, then
-            // re-check terminal: whoever wins the lock imports; a queued racer
-            // blocked here sees it already finalized and returns without work.
+        // 1. Fetch results without holding any DB lock.
+        try {
+            $records = $this->provider->results($ref);
+        } catch (ProviderJobNotFoundException $e) {
+            // The provider job is definitively gone -> TERMINAL failure (mirrors the
+            // status() 404 path); do NOT leave it running.
+            return $this->finalizeFailure($job, 'Provider job not found (results)', 'provider_job_not_found');
+        } catch (\Throwable $e) {
+            // results fetch failed -> leave running (not a retry, a later tick)
+            return ['uuid' => $job->uuid, 'status' => $job->status, 'note' => 'results_unavailable'];
+        }
+
+        // 2. Short transaction: lock, re-check terminal, import, finalize.
+        $outcome = DB::transaction(function () use ($job, $attempt, $records) {
+            $locked = SearchJob::query()
+                ->lockForUpdate()
+                ->where('uuid', $job->uuid)
+                ->first();
+
+            if (! $locked) {
+                return ['response' => ['uuid' => $job->uuid, 'status' => 'not_found'], 'ack' => false];
+            }
+            if ($locked->isTerminal()) {
+                return ['response' => ['uuid' => $locked->uuid, 'status' => $locked->status, 'already' => true], 'ack' => false];
+            }
+            $job = $locked;
+
+            if (empty($records)) {
+                $this->finish($job, SearchJob::STATUS_NO_RESULTS);
+                $attempt?->update(['outcome' => 'no_results', 'usable_results_count' => 0]);
+
+                return [
+                    'response' => ['uuid' => $job->uuid, 'status' => SearchJob::STATUS_NO_RESULTS, 'imported' => 0],
+                    'ack' => true,
+                ];
+            }
+
+            $imported = $this->importer->importResults($records);
+
+            if ($imported < 1) {
+                $this->finish($job, SearchJob::STATUS_NO_RESULTS, 'No record was importable');
+                $attempt?->update(['outcome' => 'no_results', 'usable_results_count' => 0]);
+
+                return [
+                    'response' => ['uuid' => $job->uuid, 'status' => SearchJob::STATUS_NO_RESULTS, 'imported' => $imported],
+                    'ack' => true,
+                ];
+            }
+
+            $this->finish($job, SearchJob::STATUS_SUCCEEDED);
+            $attempt?->update(['outcome' => 'succeeded', 'usable_results_count' => $imported]);
+
+            return [
+                'response' => ['uuid' => $job->uuid, 'status' => SearchJob::STATUS_SUCCEEDED, 'imported' => $imported],
+                'ack' => true,
+            ];
+        });
+
+        // 3. Ack outside the transaction (provider HTTP).
+        if ($outcome['ack']) {
+            $this->safeAck($ref);
+        }
+
+        return $outcome['response'];
+    }
+
+    /**
+     * Terminal-fail a job under a short row lock (no provider HTTP inside).
+     */
+    protected function finalizeFailure(SearchJob $job, string $message, string $error): array
+    {
+        return DB::transaction(function () use ($job, $message, $error) {
             $locked = SearchJob::query()
                 ->lockForUpdate()
                 ->where('uuid', $job->uuid)
@@ -162,43 +236,10 @@ class SearchJobRunner
             if ($locked->isTerminal()) {
                 return ['uuid' => $locked->uuid, 'status' => $locked->status, 'already' => true];
             }
-            $job = $locked;
 
-            try {
-                $records = $this->provider->results($ref);
-            } catch (ProviderJobNotFoundException $e) {
-                // The provider job is definitively gone -> TERMINAL failure (mirrors the
-                // status() 404 path); do NOT leave it running.
-                $this->finish($job, SearchJob::STATUS_FAILED, 'Provider job not found (results)');
-                return ['uuid' => $job->uuid, 'status' => SearchJob::STATUS_FAILED,
-                    'error' => 'provider_job_not_found'];
-            } catch (\Throwable $e) {
-                // results fetch failed -> leave running (not a retry, a later tick)
-                return ['uuid' => $job->uuid, 'status' => $job->status, 'note' => 'results_unavailable'];
-            }
+            $this->finish($locked, SearchJob::STATUS_FAILED, $message);
 
-            if (empty($records)) {
-                $this->finish($job, SearchJob::STATUS_NO_RESULTS);
-                // no_results still consumes/releases the job; acks the download
-                $attempt?->update(['outcome' => 'no_results', 'usable_results_count' => 0]);
-                $this->safeAck($ref);
-                return ['uuid' => $job->uuid, 'status' => SearchJob::STATUS_NO_RESULTS, 'imported' => 0];
-            }
-
-            $imported = $this->importer->importResults($records);
-
-            if ($imported < 1) {
-                $this->finish($job, SearchJob::STATUS_NO_RESULTS, 'No record was importable');
-                $attempt?->update(['outcome' => 'no_results', 'usable_results_count' => 0]);
-                $this->safeAck($ref);
-                return ['uuid' => $job->uuid, 'status' => SearchJob::STATUS_NO_RESULTS, 'imported' => $imported];
-            }
-
-            $this->finish($job, SearchJob::STATUS_SUCCEEDED);
-            $this->safeAck($ref);
-            $attempt?->update(['outcome' => 'succeeded', 'usable_results_count' => $imported]);
-
-            return ['uuid' => $job->uuid, 'status' => SearchJob::STATUS_SUCCEEDED, 'imported' => $imported];
+            return ['uuid' => $locked->uuid, 'status' => SearchJob::STATUS_FAILED, 'error' => $error];
         });
     }
 

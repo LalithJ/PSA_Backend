@@ -363,11 +363,23 @@ class PeopleController extends Controller
         $stateAbbreviations = $this->getStateAbbreviations();
 
         $stateName = $stateAbbreviations[$normalized] ?? null;
-        $canonical = $stateName ?? $this->normalizeLocation($normalized) ?? $normalized;
-        $terms = [$canonical];
-        $ukRegions = [];
+        $normalizedCountry = $this->normalizeLocation($normalized);
+        $countryName = ($normalizedCountry !== null && $normalizedCountry !== $normalized)
+            ? $normalizedCountry
+            : null;
 
-        if ($canonical === 'united kingdom') {
+        // A short code can be BOTH a US state and a country (in, de, ca, ...).
+        // Match either interpretation instead of letting the state table win.
+        $terms = array_values(array_unique(array_filter([$stateName, $countryName])));
+
+        if (empty($terms)) {
+            $terms = [$normalized];
+        }
+
+        $ukRegions = [];
+        $isUnitedKingdom = in_array('united kingdom', $terms, true);
+
+        if ($isUnitedKingdom) {
             $terms = array_merge($terms, [
                 'uk',
                 'gb',
@@ -383,7 +395,7 @@ class PeopleController extends Controller
             $terms
         )));
 
-        return $query->where(function ($locationQuery) use ($terms, $ukRegions, $canonical, $stateName, $column) {
+        return $query->where(function ($locationQuery) use ($terms, $ukRegions, $isUnitedKingdom, $stateName, $column) {
             foreach ($terms as $term) {
                 $this->whereLocationComponent($locationQuery, $column, $term);
             }
@@ -402,7 +414,7 @@ class PeopleController extends Controller
                 });
             }
 
-            if ($stateName === null && $canonical === 'united kingdom') {
+            if ($stateName === null && $isUnitedKingdom) {
                 $locationQuery->orWhereIn(\DB::raw('UPPER(country_code)'), ['GB', 'UK', 'GBR']);
             }
         });

@@ -6,6 +6,7 @@ use App\Exports\GenericCollectionExport;
 use App\Http\Controllers\Controller;
 use App\Models\ExportRequest;
 use Barryvdh\DomPDF\Facade\Pdf;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
@@ -21,14 +22,46 @@ class ExportController extends Controller
 
     private const EXPIRY_DAYS = 7;
 
+    /**
+     * GET /api/exports
+     *
+     * List the authenticated user's exports (newest first).
+     */
+    public function index(Request $request): JsonResponse
+    {
+        $exports = ExportRequest::where('user_id', $request->user()->id)
+            ->orderByDesc('created_at')
+            ->get()
+            ->map(fn (ExportRequest $export) => [
+                'id' => $export->id,
+                'format' => $export->format,
+                'status' => $export->status,
+                'downloadUrl' => $export->download_url,
+                'created_at' => $export->created_at?->toISOString(),
+                'completed_at' => $export->completed_at?->toISOString(),
+            ])
+            ->values();
+
+        return response()->json(['exports' => $exports]);
+    }
+
     public function store(Request $request)
     {
         $user = $request->user();
 
+        // Normalise format before validation (accepts CSV / csv).
+        $request->merge(['format' => strtolower((string) $request->input('format', 'csv'))]);
+
+        $validated = $request->validate([
+            'data' => 'required|array|min:1',
+            'format' => 'nullable|in:csv,pdf,excel',
+            'options' => 'nullable|array',
+        ]);
+
         // 1. Capture Inputs
-        $data = $request->input('data', []);
-        $format = strtolower($request->input('format', 'csv'));
-        $options = $request->input('options', []);
+        $data = $validated['data'];
+        $format = $validated['format'] ?? 'csv';
+        $options = $validated['options'] ?? [];
 
         // 2. Filter Data based on "Include in File" checkboxes
         $reportData = collect($data)->map(function ($item) use ($options) {
@@ -71,6 +104,9 @@ class ExportController extends Controller
             }
 
             return $row;
+        })->map(function (array $row) {
+            // Neutralise spreadsheet formula injection on every exported cell.
+            return array_map(fn ($value) => $this->sanitizeSpreadsheetCell($value), $row);
         });
 
         // 3. File Generation Setup — private disk, unguessable UUID filename.
@@ -117,6 +153,26 @@ class ExportController extends Controller
                 'message' => 'Export failed: ' . $e->getMessage(),
             ], 500);
         }
+    }
+
+    private function sanitizeSpreadsheetCell($value)
+    {
+        if (!is_string($value) || $value === '') {
+            return $value;
+        }
+
+        $first = $value[0];
+        $trimmed = ltrim($value, " \t");
+        $firstTrimmed = $trimmed[0] ?? '';
+
+        if (
+            in_array($first, ['=', '+', '-', '@', "\t", "\r"], true)
+            || in_array($firstTrimmed, ['=', '+', '-', '@'], true)
+        ) {
+            return "'" . $value;
+        }
+
+        return $value;
     }
 
     /**

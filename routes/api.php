@@ -3,7 +3,6 @@
 use App\Http\Controllers\Api\AuthController;
 use App\Http\Controllers\Api\PeopleController;
 use App\Http\Controllers\Api\SearchHistoryController;
-use App\Http\Controllers\Api\ConnectionController;
 use App\Http\Controllers\Api\ExportController;
 use App\Http\Controllers\Api\AnalyticsController;
 use App\Http\Controllers\Api\UserController;
@@ -35,22 +34,14 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/people/{id}', [PeopleController::class, 'show']);
     Route::get('/my-contacts', [PeopleController::class, 'myContacts']);
 
-   
-  
-
-
-    Route::get('/people/suggestions/connections', [PeopleController::class, 'getSuggestedConnections']);
-
     // Search history
     Route::get('/search/history', [SearchHistoryController::class, 'index']);
     Route::delete('/search/history/{id}', [SearchHistoryController::class, 'destroy']);
     Route::delete('/search/history', [SearchHistoryController::class, 'bulkDestroy']);
 
-    // Connections
-    Route::get('/connections', [ConnectionController::class, 'index']);
-    Route::post('/connections', [ConnectionController::class, 'store']);
-    Route::put('/connections/{id}/accept', [ConnectionController::class, 'accept']);
-    Route::delete('/connections/{id}', [ConnectionController::class, 'destroy']);
+    // Connections routes RETIRED (2026-12-21, H1): ConnectionController queries a
+    // `connections` table that no migration creates, and getSuggestedConnections
+    // does not exist. Re-introduce only together with a schema + UI contract.
 
     // Exports
     Route::get('/exports', [ExportController::class, 'index']);
