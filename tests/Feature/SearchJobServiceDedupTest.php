@@ -156,7 +156,7 @@ class SearchJobServiceDedupTest extends TestCase
             public function start(array $criteria, string $idempotencyKey): array
             {
                 $this->count++;
-                return ['providerReference' => 'ref', 'state' => 'queued'];
+                return ['providerReference' => 'ref-' . $this->count, 'state' => 'queued'];
             }
 
             public function status(string $ref): array
@@ -346,5 +346,89 @@ class SearchJobServiceDedupTest extends TestCase
         $this->assertFalse($res['reused'], 'must not reuse a dead job');
         $this->assertSame(1, $calls);
         $this->assertSame(1, SearchJob::count());
+    }
+
+    /**
+     * (6) Canonicalization contract (migrated from the retired legacy
+     * ScraperJobDedupTest): the fingerprint is computed over canonical params,
+     * so case and whitespace variations reuse the same job.
+     */
+    public function test_case_only_variation_reuses_job(): void
+    {
+        $u = $this->makeUser('case@example.com');
+        $calls = 0;
+        $service = new SearchJobService($this->spyProvider($calls));
+
+        $first = $service->findOrCreate($u, ['name' => 'wasim']);
+        $second = $service->findOrCreate($u, ['name' => 'Wasim']);
+
+        $this->assertFalse($first['reused']);
+        $this->assertTrue($second['reused'], 'case-only variation must reuse the same job');
+        $this->assertSame($first['jobUuid'], $second['jobUuid']);
+        $this->assertSame(1, SearchJob::count());
+        $this->assertSame(1, $calls, 'no extra provider call for a case-only variation');
+    }
+
+    /** (7) Whitespace-only variation reuses the same job. */
+    public function test_whitespace_only_variation_reuses_job(): void
+    {
+        $u = $this->makeUser('space@example.com');
+        $calls = 0;
+        $service = new SearchJobService($this->spyProvider($calls));
+
+        $first = $service->findOrCreate($u, ['name' => 'Lalith  Jayasinghe']);
+        $second = $service->findOrCreate($u, ['name' => '  LALITH JAYASINGHE  ']);
+
+        $this->assertTrue($second['reused'], 'whitespace/case variation must reuse the same job');
+        $this->assertSame($first['jobUuid'], $second['jobUuid']);
+        $this->assertSame(1, SearchJob::count());
+        $this->assertSame(1, $calls);
+    }
+
+    /** (8) A different criteria set creates a second job (different fingerprint). */
+    public function test_different_criteria_creates_new_job(): void
+    {
+        $u = $this->makeUser('diff@example.com');
+        $calls = 0;
+        $service = new SearchJobService($this->spyProvider($calls));
+
+        $first = $service->findOrCreate($u, ['name' => 'Wasim']);
+        $second = $service->findOrCreate($u, ['name' => 'Fernando']);
+
+        $this->assertFalse($second['reused']);
+        $this->assertNotSame($first['jobUuid'], $second['jobUuid']);
+        $this->assertSame(2, SearchJob::count());
+        $this->assertSame(2, $calls);
+    }
+
+    /** (9) An absent filter and a present non-empty filter are different queries. */
+    public function test_absent_vs_present_non_empty_creates_new_jobs(): void
+    {
+        $u = $this->makeUser('absent@example.com');
+        $calls = 0;
+        $service = new SearchJobService($this->spyProvider($calls));
+
+        $first = $service->findOrCreate($u, ['name' => null, 'company' => 'Acme']);
+        $second = $service->findOrCreate($u, ['name' => 'Wasim', 'company' => 'Acme']);
+
+        $this->assertFalse($second['reused'], 'absent vs present-non-empty must create different jobs');
+        $this->assertNotSame($first['jobUuid'], $second['jobUuid']);
+        $this->assertSame(2, SearchJob::count());
+    }
+
+    /** (10) An empty-string filter is equivalent to an absent (null) filter. */
+    public function test_absent_and_empty_string_are_equivalent(): void
+    {
+        $u = $this->makeUser('empty@example.com');
+        $calls = 0;
+        $service = new SearchJobService($this->spyProvider($calls));
+
+        $first = $service->findOrCreate($u, ['name' => null, 'company' => 'Acme']);
+        $second = $service->findOrCreate($u, ['name' => '', 'company' => 'Acme']);
+
+        $this->assertTrue($second['reused'], 'empty string must be equivalent to absent (null)');
+        $this->assertSame($first['jobUuid'], $second['jobUuid']);
+        $this->assertSame(1, SearchJob::count());
+        $this->assertSame(1, $calls);
     }
 }
