@@ -74,9 +74,15 @@ class AuthController extends Controller
             'password' => 'required'
         ]);
 
-        $user = User::where('email', $request->email)->firstOrFail();
+        $user = User::where('email', $request->email)->first();
 
-        if (!Hash::check($request->password, $user->password)) {
+        // Uniform 422 for unknown email and wrong password (no user enumeration),
+        // with a dummy hash check so both paths cost a bcrypt verification.
+        $hash = $user?->password
+            ?? '$2y$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi';
+        $passwordOk = Hash::check($request->password, $hash);
+
+        if (!$user || !$passwordOk) {
             throw ValidationException::withMessages([
                 'email' => ['The provided credentials are incorrect.'],
             ]);

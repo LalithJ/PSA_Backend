@@ -178,4 +178,39 @@ class AuthRegistrationTest extends TestCase
         $this->postJson('/api/register', $this->registerPayload(['password_confirmation' => 'mismatch']))
             ->assertStatus(422);
     }
+
+    public function test_login_unknown_email_and_wrong_password_return_identical_422(): void
+    {
+        $payload = $this->registerPayload();
+        $this->postJson('/api/register', $payload)->assertStatus(201);
+
+        $wrongPassword = $this->postJson('/api/login', [
+            'email' => $payload['email'],
+            'password' => 'NotThePassword123!',
+        ]);
+
+        $unknownEmail = $this->postJson('/api/login', [
+            'email' => 'nobody-' . fake()->unique()->safeEmail(),
+            'password' => 'NotThePassword123!',
+        ]);
+
+        // Same status + same message: no user enumeration.
+        $wrongPassword->assertStatus(422);
+        $unknownEmail->assertStatus(422);
+        $this->assertSame(
+            $wrongPassword->json('errors.email'),
+            $unknownEmail->json('errors.email')
+        );
+    }
+
+    public function test_login_with_valid_credentials_returns_token(): void
+    {
+        $payload = $this->registerPayload();
+        $this->postJson('/api/register', $payload)->assertStatus(201);
+
+        $this->postJson('/api/login', [
+            'email' => $payload['email'],
+            'password' => $payload['password'],
+        ])->assertOk()->assertJsonStructure(['user', 'token']);
+    }
 }

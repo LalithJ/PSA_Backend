@@ -9,6 +9,7 @@ use App\Services\SubscriptionService;
 use App\Services\TopUpService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Stripe\Exception\SignatureVerificationException;
 use Stripe\Webhook;
 
@@ -23,9 +24,24 @@ use Stripe\Webhook;
  *
  * The signature is verified with the Stripe webhook secret before any
  * fulfilment runs, so only genuine Stripe events are processed.
+ *
+ * IDEMPOTENCY: Stripe retries deliveries on any timeout/5xx. Each event id is
+ * claimed in `stripe_processed_events` (PRIMARY KEY = atomic claim) BEFORE
+ * fulfilment; a duplicate delivery finds the claim and is acknowledged without
+ * crediting again. If fulfilment throws, the claim is released and a 500 is
+ * returned so Stripe retries.
+ *
+ * PAYMENT GATE: only sessions whose `payment_status` is `paid` are fulfilled.
+ * Unpaid async sessions are acknowledged and fulfilled by their own
+ * `checkout.session.async_payment_succeeded` event.
  */
 class StripeWebhookController extends Controller
 {
+    private const FULFILLING_EVENTS = [
+        'checkout.session.completed',
+        'checkout.session.async_payment_succeeded',
+    ];
+
     public function __construct(
         private TopUpService $topUps,
         private SubscriptionService $subscriptions,
@@ -49,18 +65,65 @@ class StripeWebhookController extends Controller
             return response()->json(['message' => 'Invalid payload'], 400);
         }
 
-        if ($event->type === 'checkout.session.completed') {
-            $session = $event->data->object;
-            $metadata = $session->metadata ?? [];
+        if (!in_array($event->type, self::FULFILLING_EVENTS, true)) {
+            return response()->json(['received' => true]);
+        }
 
+        $session = $event->data->object;
+        $metadata = $session->metadata ?? [];
+
+        // Only paid sessions fulfil. An unpaid async session is acknowledged
+        // here and fulfilled by checkout.session.async_payment_succeeded.
+        if (($session->payment_status ?? null) !== 'paid') {
+            return response()->json(['received' => true, 'ignored' => 'unpaid']);
+        }
+
+        $eventId = (string) ($event->id ?? '');
+
+        if ($eventId === '') {
+            return response()->json(['message' => 'Missing event id'], 400);
+        }
+
+        if (!$this->claimEvent($eventId, (string) $event->type)) {
+            // Already processed (duplicate delivery) — acknowledge, do not re-apply.
+            return response()->json(['received' => true, 'duplicate' => true]);
+        }
+
+        try {
             if (!empty($metadata['package_id'])) {
                 $this->fulfilTopUp($session, $metadata);
             } elseif (!empty($metadata['plan_id'])) {
                 $this->fulfilSubscription($metadata);
             }
+        } catch (\Throwable $e) {
+            // Release the claim so Stripe's retry can fulfil the event.
+            $this->releaseEvent($eventId);
+            report($e);
+
+            return response()->json(['message' => 'Fulfilment failed'], 500);
         }
 
         return response()->json(['received' => true]);
+    }
+
+    /**
+     * Atomically claim an event id. Returns false when the id was already
+     * claimed by an earlier delivery.
+     */
+    private function claimEvent(string $eventId, string $type): bool
+    {
+        return DB::table('stripe_processed_events')->insertOrIgnore([
+            'event_id' => $eventId,
+            'type' => $type,
+            'processed_at' => now(),
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]) === 1;
+    }
+
+    private function releaseEvent(string $eventId): void
+    {
+        DB::table('stripe_processed_events')->where('event_id', $eventId)->delete();
     }
 
     /**

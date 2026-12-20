@@ -55,6 +55,7 @@ Route::middleware('auth:sanctum')->group(function () {
     // Exports
     Route::get('/exports', [ExportController::class, 'index']);
     Route::post('/exports', [ExportController::class, 'store']);
+    Route::get('/exports/{id}/download', [ExportController::class, 'download'])->name('exports.download');
 
     // Analytics
     Route::get('/analytics', [AnalyticsController::class, 'index']);

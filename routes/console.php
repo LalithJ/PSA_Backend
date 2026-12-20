@@ -22,3 +22,6 @@ if (file_exists(base_path('app/Models/SearchJob.php'))) {
         ->withoutOverlapping()
     ;
 }
+
+// Exports contain PII and expire after 7 days (ExportController::EXPIRY_DAYS).
+Schedule::command('exports:prune')->daily();

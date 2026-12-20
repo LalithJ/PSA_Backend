@@ -906,8 +906,10 @@ class PeopleController extends Controller
                     'first_name' => $person->first_name,
                     'last_name' => $person->last_name,
                     'name' => trim(($person->first_name ?? '') . ' ' . ($person->last_name ?? '')),
-                    'email' => $person->email,
-                    'phone' => $person->phone,
+                    // Per-type reveal gate: never expose the raw value unless
+                    // that contact type was actually revealed by this user.
+                    'email' => ($reveal['email'] ?? false) ? $person->email : null,
+                    'phone' => ($reveal['phone'] ?? false) ? $person->phone : null,
                     'company' => $person->company,
                     'position' => $person->position,
                     'location' => $person->location,
