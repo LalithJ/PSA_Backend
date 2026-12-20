@@ -13,7 +13,7 @@ class SearchHistoryController extends Controller
     {
         $filterType = $request->get('filter', 'all');
         $sortBy = $request->get('sort', 'date');
-        $limit = $request->get('limit', 50);
+        $limit = max(1, min(200, (int) $request->get('limit', 50)));
 
         $query = SearchHistory::where('user_id', $request->user()->id);
 

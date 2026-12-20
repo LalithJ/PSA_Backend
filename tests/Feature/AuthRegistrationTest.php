@@ -213,4 +213,45 @@ class AuthRegistrationTest extends TestCase
             'password' => $payload['password'],
         ])->assertOk()->assertJsonStructure(['user', 'token']);
     }
+
+    public function test_login_is_rate_limited(): void
+    {
+        $payload = $this->registerPayload();
+        $this->postJson('/api/register', $payload)->assertStatus(201);
+
+        // Fresh IP so the register call above does not consume this bucket
+        // (the throttle key is domain + IP).
+        $this->withServerVariables(['REMOTE_ADDR' => '203.0.113.9']);
+
+        for ($i = 0; $i < 10; $i++) {
+            $this->postJson('/api/login', [
+                'email' => $payload['email'],
+                'password' => 'wrong-password',
+            ])->assertStatus(422);
+        }
+
+        $this->postJson('/api/login', [
+            'email' => $payload['email'],
+            'password' => 'wrong-password',
+        ])->assertStatus(429);
+    }
+
+    public function test_user_credits_exposes_ai_gen_wallet(): void
+    {
+        $payload = $this->registerPayload();
+        $token = $this->postJson('/api/register', $payload)->assertStatus(201)->json('token');
+
+        $this->getJson('/api/user/credits', ['Authorization' => 'Bearer ' . $token])
+            ->assertOk()
+            ->assertJsonStructure([
+                'reveal_monthly_credits',
+                'reveal_topup_credits',
+                'total',
+                'ai_gen_monthly_credits',
+                'ai_gen_topup_credits',
+                'ai_gen_total',
+            ])
+            ->assertJsonPath('ai_gen_monthly_credits', 100)
+            ->assertJsonPath('ai_gen_total', 100);
+    }
 }

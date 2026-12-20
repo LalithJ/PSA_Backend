@@ -35,10 +35,14 @@ class TopUpService
 
     public function __construct(private ?object $stripe = null)
     {
-        // Default to the Cashier-configured Stripe client when none is injected
-        // (e.g. in the webhook / controller). Tests inject a fake duck-typed
-        // object exposing ->checkout->sessions->create().
-        $this->stripe ??= Cashier::stripe();
+        // Stripe client is resolved lazily on first payment use (M4): building
+        // it eagerly in the constructor breaks non-payment routes when Cashier
+        // is not configured. Tests inject a fake duck-typed client.
+    }
+
+    private function stripe(): object
+    {
+        return $this->stripe ??= Cashier::stripe();
     }
 
     /**
@@ -75,7 +79,11 @@ class TopUpService
                 'ai_gen_topup_credits' => 0,
                 'applied' => false,
                 'payment_required' => true,
+                'payment_configured' => !empty($payment['url']),
                 'stripe_checkout_url' => $payment['url'],
+                'message' => empty($payment['url'])
+                    ? 'Payment is not configured for this package.'
+                    : null,
             ];
         }
 
@@ -110,7 +118,7 @@ class TopUpService
         $successUrl = config('stripe.success_url_absolute') ?: $base . '/' . ltrim($successPath, '/');
         $cancelUrl = config('stripe.cancel_url_absolute') ?: $base . '/' . ltrim($cancelPath, '/');
 
-        $session = $this->stripe->checkout->sessions->create([
+        $session = $this->stripe()->checkout->sessions->create([
             'mode' => 'payment',
             'line_items' => [[
                 'price' => $priceId,

@@ -147,11 +147,6 @@ class PeopleController extends Controller
 
 
         $query = Person::with(self::WITH_RELATIONS);
-        \Log::info('Local search - final query count', [
-            'count' => $query->count(),
-            'sql' => $query->toSql(),
-            'bindings' => $query->getBindings()
-        ]);
         // Filters
         if (!empty($validated['name'])) {
             // 1. Split the name into parts (e.g., ["Wasim", "Jabbar"])
@@ -187,20 +182,11 @@ class PeopleController extends Controller
             $searchLocation = $validated['location'];
             $query = $this->buildLocationQuery($query, $searchLocation);
         }
-        \Log::info('===== LOCAL SEARCH DEBUG =====');
-        \Log::info('Search params:', $validated);
-        \Log::info('Final SQL: ' . $query->toSql());
-        \Log::info('Final bindings: ', $query->getBindings());
-        \Log::info('Query count: ' . $query->count());
 
         $people = $query->limit($this->maxResultsPerQuery($user))->get();
-        \Log::info('People collection count: ' . $people->count());
-        \Log::info('People collection isEmpty: ' . ($people->isEmpty() ? 'true' : 'false'));
         if ($people->isEmpty()) {
-            \Log::info('❌ No local results found, falling back to advanced search');
             return null;
         }
-        \Log::info('✅ Local results found, returning ' . $people->count() . ' records');
         // Reveal status
         $revealStatus = $this->getRevealStatus(
             $user?->id,

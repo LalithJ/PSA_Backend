@@ -11,6 +11,7 @@ use App\Models\Person;
 use App\Models\Project;
 use App\Models\Publication;
 use App\Models\Recommendation;
+use App\Models\SocialProfile;
 use App\Models\VolunteerExperience;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\DB;
@@ -38,6 +39,7 @@ class PromotedDataImporter
     private const TABLE_MODELS = [
         'experience' => Experience::class,
         'education' => Education::class,
+        'social_profiles' => SocialProfile::class,
         'languages' => Language::class,
         'certifications' => Certification::class,
         'projects' => Project::class,
@@ -129,7 +131,7 @@ class PromotedDataImporter
         /** @var Model $model */
         $fillable = (new $model())->getFillable();
         $data = array_intersect_key($row, array_flip($fillable));
-        return $this->nullInvalidDates($data);
+        return $this->nullInvalidDates($model, $data);
     }
 
     /**
@@ -140,11 +142,13 @@ class PromotedDataImporter
      * never fabricate; NULL is the safe representation. Non-date columns and
      * already-NULL/empty date values pass through unchanged.
      */
-    private function nullInvalidDates(array $data): array
+    private function nullInvalidDates(string $model, array $data): array
     {
+        $casts = (new $model())->getCasts();
+
         foreach ($data as $key => $value) {
-            $isDateCol = substr((string) $key, -5) === '_date'
-                || $key === 'date';
+            $cast = $casts[$key] ?? null;
+            $isDateCol = in_array($cast, ['date', 'datetime', 'immutable_date', 'immutable_datetime'], true);
             if (! $isDateCol || $value === null || $value === '') {
                 continue;
             }

@@ -126,6 +126,12 @@ class SearchJobRunner
 
         if (in_array($state, ['failed', 'permenantly_failed'], true)) {
             $this->finish($job, SearchJob::STATUS_FAILED, $status['error'] ?? 'provider failed');
+            $attempt?->update([
+                'status' => 'failed',
+                'outcome' => 'failed',
+                'error_message' => $status['error'] ?? 'provider failed',
+                'completed_at' => now(),
+            ]);
             return ['uuid' => $job->uuid, 'status' => SearchJob::STATUS_FAILED];
         }
 
@@ -181,8 +187,13 @@ class SearchJobRunner
             $job = $locked;
 
             if (empty($records)) {
-                $this->finish($job, SearchJob::STATUS_NO_RESULTS);
-                $attempt?->update(['outcome' => 'no_results', 'usable_results_count' => 0]);
+                $this->finish($job, SearchJob::STATUS_NO_RESULTS, null, 0);
+                $attempt?->update([
+                    'status' => 'completed',
+                    'outcome' => 'no_results',
+                    'usable_results_count' => 0,
+                    'completed_at' => now(),
+                ]);
 
                 return [
                     'response' => ['uuid' => $job->uuid, 'status' => SearchJob::STATUS_NO_RESULTS, 'imported' => 0],
@@ -193,8 +204,13 @@ class SearchJobRunner
             $imported = $this->importer->importResults($records);
 
             if ($imported < 1) {
-                $this->finish($job, SearchJob::STATUS_NO_RESULTS, 'No record was importable');
-                $attempt?->update(['outcome' => 'no_results', 'usable_results_count' => 0]);
+                $this->finish($job, SearchJob::STATUS_NO_RESULTS, 'No record was importable', 0);
+                $attempt?->update([
+                    'status' => 'completed',
+                    'outcome' => 'no_results',
+                    'usable_results_count' => 0,
+                    'completed_at' => now(),
+                ]);
 
                 return [
                     'response' => ['uuid' => $job->uuid, 'status' => SearchJob::STATUS_NO_RESULTS, 'imported' => $imported],
@@ -202,8 +218,13 @@ class SearchJobRunner
                 ];
             }
 
-            $this->finish($job, SearchJob::STATUS_SUCCEEDED);
-            $attempt?->update(['outcome' => 'succeeded', 'usable_results_count' => $imported]);
+            $this->finish($job, SearchJob::STATUS_SUCCEEDED, null, $imported);
+            $attempt?->update([
+                'status' => 'completed',
+                'outcome' => 'succeeded',
+                'usable_results_count' => $imported,
+                'completed_at' => now(),
+            ]);
 
             return [
                 'response' => ['uuid' => $job->uuid, 'status' => SearchJob::STATUS_SUCCEEDED, 'imported' => $imported],
@@ -249,7 +270,8 @@ class SearchJobRunner
             $this->provider->acknowledge($ref);
         } catch (\Throwable $e) {
             // ack failure is tolerated: a later reconciler retry re-imports
-            // idempotently and re-acks.
+            // idempotently and re-acks. Log it instead of swallowing silently (M10).
+            report($e);
         }
     }
 
@@ -262,7 +284,7 @@ class SearchJobRunner
      * leaking the last mid-flight scraper value (e.g. 12/16/45) onto a job that
      * already reached succeeded/no_results/failed.
      */
-    protected function finish(SearchJob $job, string $status, ?string $message = null): void
+    protected function finish(SearchJob $job, string $status, ?string $message = null, ?int $resultCount = null): void
     {
         $job->status = $status;
         $job->progress = 100;
@@ -270,6 +292,9 @@ class SearchJobRunner
         $job->error_summary = $message;
         $job->current_message = $message;
         $job->completed_at = now();
+        if ($resultCount !== null) {
+            $job->result_count = $resultCount;
+        }
         $job->save();
     }
 }

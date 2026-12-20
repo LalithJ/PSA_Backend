@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Services\SearchJobs\OurScraperProvider;
 use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\Http;
 use Tests\TestCase;
 
@@ -15,6 +16,15 @@ use Tests\TestCase;
  */
 class OurScraperProviderTest extends TestCase
 {
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        // The client only sends Authorization when a token is configured
+        // (there is no built-in default token — M9).
+        Config::set('searchjobs.token', 'test-token');
+    }
+
     public function test_start_posts_criteria_and_returns_reference(): void
     {
         Http::fake([

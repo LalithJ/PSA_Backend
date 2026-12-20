@@ -78,23 +78,27 @@ class UserController extends Controller
     public function updateSubscription(Request $request): JsonResponse
     {
         $data = $request->validate([
-            'plan' => 'required|in:starter,pro,enterprise',
+            // Validate against the DB catalog instead of a hardcoded slug list.
+            'plan' => ['required', 'string', Rule::exists('subscription_plans', 'slug')->where('is_active', true)],
+            'billing' => 'sometimes|in:monthly,annual',
         ]);
 
         // Find the actual Plan ID from your subscription_plans table
         $planRecord = SubscriptionPlan::where('slug', $data['plan'])->firstOrFail();
 
         $user = $request->user();
+        $billing = $data['billing'] ?? 'monthly';
 
-        $result = $this->subscriptions->subscribe($user, $planRecord);
+        $result = $this->subscriptions->subscribe($user, $planRecord, $billing);
 
         // A plan that requires a real payment gateway is NOT applied yet — the
         // user keeps their current plan until payment is confirmed. Preserve the
         // existing 200 / { message, data: current-user } contract.
         if ($result['payment_required']) {
             return response()->json([
-                'message' => 'This plan requires a payment gateway and was not applied.',
+                'message' => $result['message'] ?? 'This plan requires a payment gateway and was not applied.',
                 'payment_required' => true,
+                'payment_configured' => $result['payment_configured'] ?? false,
                 'stripe_checkout_url' => $result['stripe_checkout_url'],
                 'data' => $user->load(['profile', 'plan']),
             ]);

@@ -14,7 +14,7 @@ return [
     'base_url' => env('SEARCH_JOBS_BASE_URL', 'http://127.0.0.1:9800'),
     'endpoint_start' => '/internal/scraper-searches',
     'timeout' => (int) env('SEARCH_JOBS_PROVIDER_TIMEOUT', 15), // per-provider safety trip (seconds)
-    'token' => env('SEARCH_JOBS_PROVIDER_TOKEN', env('SCRAPER_INTERNAL_TOKEN', 'devkey123')),
+    'token' => env('SEARCH_JOBS_PROVIDER_TOKEN', env('SCRAPER_INTERNAL_TOKEN', '')),
 
     /*
     |--------------------------------------------------------------------------

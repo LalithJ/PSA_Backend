@@ -16,12 +16,12 @@ use App\Http\Controllers\Api\EmailScraperJobController;
 use App\Http\Controllers\Api\TopupController;
 use App\Http\Controllers\Api\StripeWebhookController;
 use Illuminate\Http\Request;
-// Public routes
-Route::post('/login', [AuthController::class, 'login']);
-Route::post('/register', [AuthController::class, 'register']);
+// Public routes (rate limited — A2)
+Route::post('/login', [AuthController::class, 'login'])->middleware('throttle:10,1');
+Route::post('/register', [AuthController::class, 'register'])->middleware('throttle:10,1');
 
 // Stripe webhook (public, no auth — signature verified inside the controller).
-Route::post('/stripe/webhook', [StripeWebhookController::class, 'handle']);
+Route::post('/stripe/webhook', [StripeWebhookController::class, 'handle'])->middleware('throttle:120,1');
 
 // Protected routes
 Route::middleware('auth:sanctum')->group(function () {
@@ -57,10 +57,16 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/plans', [UserController::class, 'plans']);
 
     Route::get('/user/credits', function (Request $request) {
+        $user = $request->user();
+
         return response()->json([
-            'reveal_monthly_credits' => $request->user()->reveal_monthly_credits,
-            'reveal_topup_credits' => $request->user()->reveal_topup_credits,
-            'total' => $request->user()->reveal_monthly_credits + $request->user()->reveal_topup_credits
+            'reveal_monthly_credits' => $user->reveal_monthly_credits,
+            'reveal_topup_credits' => $user->reveal_topup_credits,
+            'total' => $user->reveal_monthly_credits + $user->reveal_topup_credits,
+            // AI-gen wallet (previously omitted — L2)
+            'ai_gen_monthly_credits' => $user->ai_gen_monthly_credits,
+            'ai_gen_topup_credits' => $user->ai_gen_topup_credits,
+            'ai_gen_total' => $user->ai_gen_monthly_credits + $user->ai_gen_topup_credits,
         ]);
     });
 
