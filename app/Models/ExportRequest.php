@@ -19,6 +19,7 @@ class ExportRequest extends Model
         'format',      // enum: 'csv', 'pdf', 'excel'
         'status',      // enum: 'pending', 'processing', 'completed', 'failed'
         'download_url',
+        'file_path',
         'completed_at'
     ];
 

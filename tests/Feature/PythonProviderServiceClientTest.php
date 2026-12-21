@@ -6,6 +6,7 @@ use App\Services\SearchJobs\PythonProviderServiceClient;
 use App\Services\SearchJobs\ProviderJobNotFoundException;
 use App\Services\SearchJobs\SearchProviderContract;
 use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\Http;
 use Tests\TestCase;
 
@@ -26,6 +27,15 @@ use Tests\TestCase;
  */
 class PythonProviderServiceClientTest extends TestCase
 {
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        // The client only sends Authorization when a token is configured
+        // (there is no built-in default token — M9).
+        Config::set('searchjobs.provider_service_token', 'test-token');
+    }
+
     protected function base(): string
     {
         return (string) config('searchjobs.provider_service_base_url');

@@ -14,15 +14,26 @@ return [
     |
     */
 
-    'base_url' => env('FRONTEND_URL', env('APP_URL')),
+    'base_url' => env('FRONTEND_URL', env('APP_URL', 'http://localhost')),
 
-    'success_url' => env('STRIPE_SUCCESS_URL'),
+    // Redirect paths. Defaults keep checkout usable when the env keys are
+    // unset (previously null -> redirect became just the base URL).
+    'success_url' => env('STRIPE_SUCCESS_URL', '/credits'),
 
-    'cancel_url' => env('STRIPE_CANCEL_URL'),
+    'cancel_url' => env('STRIPE_CANCEL_URL', '/credits'),
 
     // Subscription checkout redirects. Default to the plans page.
-    'success_url_subscription' => env('STRIPE_SUCCESS_URL_SUBSCRIPTION'),
+    'success_url_subscription' => env('STRIPE_SUCCESS_URL_SUBSCRIPTION', '/plans'),
 
-    'cancel_url_subscription' => env('STRIPE_CANCEL_URL_SUBSCRIPTION'),
+    'cancel_url_subscription' => env('STRIPE_CANCEL_URL_SUBSCRIPTION', '/plans'),
+
+    // Optional absolute overrides; when empty the base_url + path is used.
+    'success_url_absolute' => env('STRIPE_SUCCESS_URL_ABSOLUTE'),
+
+    'cancel_url_absolute' => env('STRIPE_CANCEL_URL_ABSOLUTE'),
+
+    'success_url_absolute_subscription' => env('STRIPE_SUCCESS_URL_ABSOLUTE_SUBSCRIPTION'),
+
+    'cancel_url_absolute_subscription' => env('STRIPE_CANCEL_URL_ABSOLUTE_SUBSCRIPTION'),
 
 ];

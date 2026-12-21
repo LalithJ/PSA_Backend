@@ -222,18 +222,26 @@ EOT;
 
         if (!empty($snapshot['employment_history'])) {
             $lines[] = 'Selected employment history:'; // sub-block
+            $experiences = $contact->experiences()
+                ->whereIn('id', $snapshot['employment_history'])
+                ->get()
+                ->keyBy('id');
             foreach ($snapshot['employment_history'] as $id) {
-                if ($exp = $contact->experiences()->find($id)) {
+                if ($exp = $experiences->get($id)) {
                     $lines[] = "  - {$exp->position} at {$exp->company}"
-                        . ($exp->current ? ' (current)' : " ({$exp->start_date?->format('Y')}–{$exp->end_date?->format('Y')})");
+                        . ($exp->current ? ' (current)' : " ({$exp->start_date?->format('Y')}-{$exp->end_date?->format('Y')})");
                 }
             }
         }
 
         if (!empty($snapshot['education'])) {
             $lines[] = 'Selected education:'; // sub-block
+            $education = $contact->education()
+                ->whereIn('id', $snapshot['education'])
+                ->get()
+                ->keyBy('id');
             foreach ($snapshot['education'] as $id) {
-                if ($edu = $contact->education()->find($id)) {
+                if ($edu = $education->get($id)) {
                     $lines[] = "  - {$edu->degree}" . ($edu->field ? " in {$edu->field}" : '') . " at {$edu->institution}";
                 }
             }

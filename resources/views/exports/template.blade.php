@@ -12,9 +12,11 @@
     <table>
         <thead>
             <tr>
-                @foreach(array_keys($rows[0]) as $header)
-                    <th>{{ $header }}</th>
-                @endforeach
+                @if($rows->isNotEmpty())
+                    @foreach(array_keys($rows[0]) as $header)
+                        <th>{{ $header }}</th>
+                    @endforeach
+                @endif
             </tr>
         </thead>
         <tbody>

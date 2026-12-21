@@ -28,9 +28,16 @@ class StripeCheckoutWebhookTest extends TestCase
     {
         parent::setUp();
 
-        foreach (['personal_access_tokens', 'user_profiles', 'search_history', 'topup_packages', 'subscription_plans', 'users'] as $t) {
+        foreach (['personal_access_tokens', 'user_profiles', 'search_history', 'topup_packages', 'subscription_plans', 'stripe_processed_events', 'users'] as $t) {
             Schema::dropIfExists($t);
         }
+
+        Schema::create('stripe_processed_events', function ($t) {
+            $t->string('event_id')->primary();
+            $t->string('type')->nullable();
+            $t->timestamp('processed_at')->nullable();
+            $t->timestamps();
+        });
 
         Schema::create('users', function ($t) {
             $t->id();
@@ -335,6 +342,7 @@ class StripeCheckoutWebhookTest extends TestCase
                 'object' => [
                     'id' => 'cs_test_123',
                     'object' => 'checkout.session',
+                    'payment_status' => 'paid',
                     'metadata' => [
                         'user_id' => (string) $user->id,
                         'package_id' => (string) $package->id,
@@ -371,6 +379,7 @@ class StripeCheckoutWebhookTest extends TestCase
                 'object' => [
                     'id' => 'cs_test_456',
                     'object' => 'checkout.session',
+                    'payment_status' => 'paid',
                     'metadata' => [
                         'user_id' => (string) $user->id,
                         'plan_id' => (string) $starter->id,
@@ -408,5 +417,127 @@ class StripeCheckoutWebhookTest extends TestCase
         // Nothing applied.
         $user->refresh();
         $this->assertSame(0, $user->reveal_topup_credits);
+    }
+
+    // ---- Idempotency / payment gate (C1) ----------------------------------
+
+    private function paidTopUpEvent(User $user, TopupPackage $package, string $eventId = 'evt_test_dup'): array
+    {
+        return [
+            'id' => $eventId,
+            'object' => 'event',
+            'type' => 'checkout.session.completed',
+            'data' => [
+                'object' => [
+                    'id' => 'cs_test_123',
+                    'object' => 'checkout.session',
+                    'payment_status' => 'paid',
+                    'metadata' => [
+                        'user_id' => (string) $user->id,
+                        'package_id' => (string) $package->id,
+                    ],
+                ],
+            ],
+        ];
+    }
+
+    private function makeTopupPackage(): TopupPackage
+    {
+        return TopupPackage::create([
+            'name' => 'Reveal 100',
+            'credits' => 100,
+            'wallet' => 'reveal',
+            'price' => 39.00,
+            'stripe_price_id' => 'price_reveal_100',
+            'payment_gateway_required' => true,
+            'is_active' => true,
+        ]);
+    }
+
+    public function test_webhook_duplicate_delivery_credits_only_once(): void
+    {
+        $user = $this->makeUser();
+        $package = $this->makeTopupPackage();
+        $signed = $this->signedPayload($this->paidTopUpEvent($user, $package));
+
+        $this->postRaw('/api/stripe/webhook', $signed['payload'], $signed['header'])
+            ->assertOk()
+            ->assertJsonPath('received', true);
+
+        // Stripe retries the same event id (timeout / 5xx on our side).
+        $this->postRaw('/api/stripe/webhook', $signed['payload'], $signed['header'])
+            ->assertOk()
+            ->assertJsonPath('duplicate', true);
+
+        $user->refresh();
+        $this->assertSame(100, $user->reveal_topup_credits);
+        $this->assertDatabaseCount('credit_transactions', 1);
+        $this->assertDatabaseCount('stripe_processed_events', 1);
+    }
+
+    public function test_webhook_unpaid_session_is_not_credited(): void
+    {
+        $user = $this->makeUser();
+        $package = $this->makeTopupPackage();
+
+        $event = $this->paidTopUpEvent($user, $package, 'evt_test_unpaid');
+        $event['data']['object']['payment_status'] = 'unpaid';
+
+        $signed = $this->signedPayload($event);
+
+        $this->postRaw('/api/stripe/webhook', $signed['payload'], $signed['header'])
+            ->assertOk()
+            ->assertJsonPath('ignored', 'unpaid');
+
+        $user->refresh();
+        $this->assertSame(0, $user->reveal_topup_credits);
+        $this->assertDatabaseCount('credit_transactions', 0);
+        $this->assertDatabaseCount('stripe_processed_events', 0);
+    }
+
+    public function test_webhook_fulfilment_failure_releases_claim_and_returns_500(): void
+    {
+        $user = $this->makeUser();
+        $package = $this->makeTopupPackage();
+        $signed = $this->signedPayload($this->paidTopUpEvent($user, $package, 'evt_test_fail'));
+
+        // Force the top-up service to fail, as a transient DB error would.
+        // The controller instance (and its injected service) is cached on the
+        // route, so the same object is reused for the retry.
+        $fake = new class extends TopUpService {
+            public bool $fail = true;
+
+            public function __construct()
+            {
+            }
+
+            public function applyTopUp(int $userId, TopupPackage $package): void
+            {
+                if ($this->fail) {
+                    throw new \RuntimeException('transient failure');
+                }
+
+                parent::applyTopUp($userId, $package);
+            }
+        };
+
+        $this->app->instance(TopUpService::class, $fake);
+
+        $this->postRaw('/api/stripe/webhook', $signed['payload'], $signed['header'])
+            ->assertStatus(500);
+
+        $user->refresh();
+        $this->assertSame(0, $user->reveal_topup_credits);
+        $this->assertDatabaseCount('stripe_processed_events', 0);
+
+        // Claim was released, so Stripe's retry succeeds once the fault clears.
+        $fake->fail = false;
+
+        $this->postRaw('/api/stripe/webhook', $signed['payload'], $signed['header'])
+            ->assertOk();
+
+        $user->refresh();
+        $this->assertSame(100, $user->reveal_topup_credits);
+        $this->assertDatabaseCount('stripe_processed_events', 1);
     }
 }

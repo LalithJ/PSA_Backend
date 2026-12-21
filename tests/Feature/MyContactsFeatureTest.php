@@ -102,21 +102,27 @@ class MyContactsFeatureTest extends TestCase
             'first_name' => $firstName,
             'last_name' => $lastName,
             'email' => strtolower($firstName) . '@acme.com',
+            'phone' => '+1 555 0100',
             'company' => 'Acme Ltd',
             'position' => 'Marketing Director',
             'location' => 'Colombo',
         ]);
     }
 
-    private function attach(User $user, Person $person, array $types = ['email', 'phone']): void
+    private function attach(User $user, Person $person, array $types = ['email', 'phone'], ?\DateTimeInterface $at = null): void
     {
-        MyContact::create([
+        $contact = MyContact::create([
             'user_id' => $user->id,
             'person_id' => $person->id,
             'source' => 'reveal',
             'is_revealed' => !empty($types),
             'revealed_at' => !empty($types) ? now() : null,
         ]);
+
+        if ($at !== null) {
+            // Make ordering deterministic (same-second inserts tie on created_at).
+            MyContact::where('id', $contact->id)->update(['created_at' => $at, 'updated_at' => $at]);
+        }
 
         foreach ($types as $type) {
             \Illuminate\Support\Facades\DB::table('revealed_contacts')->insert([
@@ -143,8 +149,8 @@ class MyContactsFeatureTest extends TestCase
         $other = $this->makeUser();
         $p1 = $this->makePerson('person-a', 'John', 'Smith');
         $p2 = $this->makePerson('person-b', 'Jane', 'Doe');
-        $this->attach($user, $p1);
-        $this->attach($user, $p2);
+        $this->attach($user, $p1, ['email', 'phone'], now());
+        $this->attach($user, $p2, ['email', 'phone'], now()->subMinute());
         // Another user's contact must NOT leak.
         $p3 = $this->makePerson('person-c', 'Hacker', 'Person');
         $this->attach($other, $p3);
@@ -165,10 +171,10 @@ class MyContactsFeatureTest extends TestCase
         $user = $this->makeUser();
         // Email only revealed.
         $p1 = $this->makePerson('person-a', 'John', 'Smith');
-        $this->attach($user, $p1, ['email']);
+        $this->attach($user, $p1, ['email'], now());
         // Phone only revealed.
         $p2 = $this->makePerson('person-b', 'Jane', 'Doe');
-        $this->attach($user, $p2, ['phone']);
+        $this->attach($user, $p2, ['phone'], now()->subMinute());
 
         $this->getJson('/api/my-contacts', $this->authHeaders($user))
             ->assertOk()
@@ -178,6 +184,26 @@ class MyContactsFeatureTest extends TestCase
             ->assertJsonPath('contacts.1.person.name', 'Jane Doe')
             ->assertJsonPath('contacts.1.revealed.email', false)
             ->assertJsonPath('contacts.1.revealed.phone', true);
+    }
+
+    public function test_my_contacts_never_exposes_unrevealed_contact_values(): void
+    {
+        $user = $this->makeUser();
+
+        // Email revealed, phone NOT revealed -> only email is returned.
+        $p1 = $this->makePerson('person-a', 'John', 'Smith');
+        $this->attach($user, $p1, ['email'], now());
+
+        // Phone revealed, email NOT revealed -> only phone is returned.
+        $p2 = $this->makePerson('person-b', 'Jane', 'Doe');
+        $this->attach($user, $p2, ['phone'], now()->subMinute());
+
+        $this->getJson('/api/my-contacts', $this->authHeaders($user))
+            ->assertOk()
+            ->assertJsonPath('contacts.0.person.email', 'john@acme.com')
+            ->assertJsonPath('contacts.0.person.phone', null)
+            ->assertJsonPath('contacts.1.person.email', null)
+            ->assertJsonPath('contacts.1.person.phone', '+1 555 0100');
     }
 
     public function test_my_contacts_empty_for_user_with_none(): void

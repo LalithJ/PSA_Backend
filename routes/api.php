@@ -3,7 +3,6 @@
 use App\Http\Controllers\Api\AuthController;
 use App\Http\Controllers\Api\PeopleController;
 use App\Http\Controllers\Api\SearchHistoryController;
-use App\Http\Controllers\Api\ConnectionController;
 use App\Http\Controllers\Api\ExportController;
 use App\Http\Controllers\Api\AnalyticsController;
 use App\Http\Controllers\Api\UserController;
@@ -17,12 +16,12 @@ use App\Http\Controllers\Api\EmailScraperJobController;
 use App\Http\Controllers\Api\TopupController;
 use App\Http\Controllers\Api\StripeWebhookController;
 use Illuminate\Http\Request;
-// Public routes
-Route::post('/login', [AuthController::class, 'login']);
-Route::post('/register', [AuthController::class, 'register']);
+// Public routes (rate limited — A2)
+Route::post('/login', [AuthController::class, 'login'])->middleware('throttle:10,1');
+Route::post('/register', [AuthController::class, 'register'])->middleware('throttle:10,1');
 
 // Stripe webhook (public, no auth — signature verified inside the controller).
-Route::post('/stripe/webhook', [StripeWebhookController::class, 'handle']);
+Route::post('/stripe/webhook', [StripeWebhookController::class, 'handle'])->middleware('throttle:120,1');
 
 // Protected routes
 Route::middleware('auth:sanctum')->group(function () {
@@ -35,26 +34,19 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/people/{id}', [PeopleController::class, 'show']);
     Route::get('/my-contacts', [PeopleController::class, 'myContacts']);
 
-   
-  
-
-
-    Route::get('/people/suggestions/connections', [PeopleController::class, 'getSuggestedConnections']);
-
     // Search history
     Route::get('/search/history', [SearchHistoryController::class, 'index']);
     Route::delete('/search/history/{id}', [SearchHistoryController::class, 'destroy']);
     Route::delete('/search/history', [SearchHistoryController::class, 'bulkDestroy']);
 
-    // Connections
-    Route::get('/connections', [ConnectionController::class, 'index']);
-    Route::post('/connections', [ConnectionController::class, 'store']);
-    Route::put('/connections/{id}/accept', [ConnectionController::class, 'accept']);
-    Route::delete('/connections/{id}', [ConnectionController::class, 'destroy']);
+    // Connections routes RETIRED (2026-12-21, H1): ConnectionController queries a
+    // `connections` table that no migration creates, and getSuggestedConnections
+    // does not exist. Re-introduce only together with a schema + UI contract.
 
     // Exports
     Route::get('/exports', [ExportController::class, 'index']);
     Route::post('/exports', [ExportController::class, 'store']);
+    Route::get('/exports/{id}/download', [ExportController::class, 'download'])->name('exports.download');
 
     // Analytics
     Route::get('/analytics', [AnalyticsController::class, 'index']);
@@ -65,10 +57,16 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/plans', [UserController::class, 'plans']);
 
     Route::get('/user/credits', function (Request $request) {
+        $user = $request->user();
+
         return response()->json([
-            'reveal_monthly_credits' => $request->user()->reveal_monthly_credits,
-            'reveal_topup_credits' => $request->user()->reveal_topup_credits,
-            'total' => $request->user()->reveal_monthly_credits + $request->user()->reveal_topup_credits
+            'reveal_monthly_credits' => $user->reveal_monthly_credits,
+            'reveal_topup_credits' => $user->reveal_topup_credits,
+            'total' => $user->reveal_monthly_credits + $user->reveal_topup_credits,
+            // AI-gen wallet (previously omitted — L2)
+            'ai_gen_monthly_credits' => $user->ai_gen_monthly_credits,
+            'ai_gen_topup_credits' => $user->ai_gen_topup_credits,
+            'ai_gen_total' => $user->ai_gen_monthly_credits + $user->ai_gen_topup_credits,
         ]);
     });
 

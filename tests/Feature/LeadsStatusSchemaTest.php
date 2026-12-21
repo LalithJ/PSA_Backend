@@ -48,10 +48,23 @@ class LeadsStatusSchemaTest extends TestCase
     /** 1. Status is VARCHAR(50), NOT ENUM. */
     public function test_leads_status_is_varchar_not_enum(): void
     {
-        $type = DB::selectOne("SELECT type FROM pragma_table_info('leads') WHERE name = 'status'");
-        // SQLite reports the declared type string; assert it is not an ENUM.
-        $this->assertNotNull($type);
-        $this->assertStringNotContainsStringIgnoringCase('enum', $type->type, 'leads.status must not be an ENUM.');
+        $driver = DB::connection()->getDriverName();
+
+        if (in_array($driver, ['mysql', 'mariadb'], true)) {
+            // MySQL/MariaDB: INFORMATION_SCHEMA.COLUMNS.COLUMN_TYPE (e.g. varchar(50)).
+            $column = DB::selectOne(
+                'SELECT COLUMN_TYPE AS type FROM information_schema.COLUMNS'
+                . ' WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?',
+                ['leads', 'status'],
+            );
+        } else {
+            // SQLite: pragma_table_info reports the declared type string.
+            $column = DB::selectOne("SELECT type FROM pragma_table_info('leads') WHERE name = ?", ['status']);
+        }
+
+        $this->assertNotNull($column, 'leads.status column must exist.');
+        $this->assertStringNotContainsStringIgnoringCase('enum', (string) $column->type, 'leads.status must not be an ENUM.');
+        $this->assertStringContainsStringIgnoringCase('varchar', (string) $column->type, 'leads.status must be a VARCHAR column.');
     }
 
     /** 2. Accepts the legitimate application status 'enriched'. */

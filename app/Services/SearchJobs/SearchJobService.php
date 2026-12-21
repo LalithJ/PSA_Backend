@@ -87,6 +87,7 @@ class SearchJobService
         $job->fingerprint = $this->fingerprint($params);
         $job->active_fingerprint = $job->fingerprint; // UNIQUE => atomic dedup
         $job->status = SearchJob::STATUS_RUNNING;
+        $job->started_at = now();
         $job->search_params = $params;
         $job->current_provider = config('searchjobs.own_api_provider', 'own_api');
 
@@ -122,8 +123,7 @@ class SearchJobService
 
     protected function isUniqueViolation(\Illuminate\Database\QueryException $e): bool
     {
-        return str_contains($e->getMessage(), 'Duplicate entry')
-            || (int) $e->errorInfo[1] === 1062;
+        return (int) ($e->errorInfo[1] ?? 0) === 1062;
     }
 
     /**
@@ -138,12 +138,23 @@ class SearchJobService
         $attempt->sequence = 1;
         $attempt->status = 'running';
         $attempt->idempotency_key = $idem;
+        $attempt->started_at = now();
         $attempt->save();
 
         $job->current_attempt_id = $attempt->id;
         $job->save();
 
-        $resp = $this->provider->start($job->search_params ?? [], $idem);
+        try {
+            $resp = $this->provider->start($job->search_params ?? [], $idem);
+        } catch (\Throwable $e) {
+            // The job never started. Remove the row so the permanent all-status
+            // fingerprint dedup cannot reuse a dead job forever (H2).
+            $attempt->delete();
+            $job->delete();
+
+            throw $e;
+        }
+
         $attempt->provider_reference = $resp['providerReference'] ?? null;
         $attempt->save();
     }
