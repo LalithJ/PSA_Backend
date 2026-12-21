@@ -94,7 +94,8 @@ return [
         'users' => [
             'provider' => 'users',
             'table' => env('AUTH_PASSWORD_RESET_TOKEN_TABLE', 'password_reset_tokens'),
-            'expire' => 60,
+            // Long-lived set-password links for JVZoo buyers (days, not minutes).
+            'expire' => (int) env('SET_PASSWORD_TOKEN_EXPIRE_MINUTES', 4320),
             'throttle' => 60,
         ],
     ],

@@ -235,6 +235,30 @@ purchases and other users are unaffected. Replay overrides for rows that lost id
 `payments:unfulfilled --replay=stripe:<evt> --user=<id> --package=<id> --confirm` (validated;
 an invalid override fails and leaves the row pending).
 
+## 8. IPN handler follow-ups (2026-12-21, second pass)
+
+- **Set-password tokens are long-lived**: `auth.passwords.users.expire` = 4320 min (3 days, `SET_PASSWORD_TOKEN_EXPIRE_MINUTES`).
+  `POST /api/set-password/resend` (public, throttle 5/min) re-sends the link with an identical response whether or not the
+  address exists. A mail failure is recorded through the dead-letter path (`provider: system`, `event_kind: set_password_mail`,
+  `reason: mail_failed`) so the link can be re-sent.
+- **Empty `JVZOO_IPN_SECRET`**: the IPN endpoint refuses with **500** and alerts (never verifies against an empty secret).
+- **IPN rate limiting**: `/api/jvzoo/ipn` has no route throttle — valid IPNs are unlimited; failed signatures are counted per IP
+  (`jvzoo-ipn-bad:{ip}`, 1 h window), 429 after 30, and an alert fires at the 5th failure. `/api/stripe/webhook` is outside the
+  `api` limiter (that limiter only applies to the authenticated group) and keeps its explicit `throttle:120,1`.
+- **A product is a trial when `initial_days > 0`** (SALE expiry = now + `initial_days`); `renewal_days = null` means it never
+  renews. Mode B = trial product (`initial_days: 7`, `renewal_days: null`) + a separate monthly product (`initial_days: 0`,
+  `renewal_days: 30`).
+- **Upsell**: a SALE carrying `cupsellreceipt` resolves the buyer from the original SALE event with that receipt (then
+  `cvendthru`, then e-mail). **Tier rule**: a lower-tier SALE never downgrades a higher tier (`config('jvzoo.plan_tiers')`).
+  **Expiry rule**: a SALE never shortens an existing later expiry. **BILL flags**: `non_rebilling_product` (renewal_days null)
+  and `bill_for_other_product` (product is not the user's current one) go to the dead-letter table.
+- **Account price**: `GET /api/user/profile` now returns `subscription: {source, product_id, price, currency, expires_at,
+  suspended_at}` where `price` is the configured product price (`config('jvzoo.products.*.price')`), not `ctransamount`;
+  `subscription_price_paid` is hidden from the API.
+- **SPA**: `src/components/auth/SetPassword.tsx` (route `/set-password`), `src/components/Suspended.tsx` (shown on
+  `subscription_expired` via the apiAdapter response interceptor + AuthContext `suspended`), and a “Set or reset your
+  password” link on the sign-in page that calls `/api/set-password/resend`.
+
 ## 5. Secret handling
 
 `JVZOO_IPN_SECRET` lives in the local `.env` only (gitignored); `.env.example` carries an empty

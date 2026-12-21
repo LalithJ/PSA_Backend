@@ -23,11 +23,13 @@ Route::post('/register', [AuthController::class, 'register'])->middleware('throt
 // Stripe webhook (public, no auth — signature verified inside the controller).
 Route::post('/stripe/webhook', [StripeWebhookController::class, 'handle'])->middleware('throttle:120,1');
 
-// JVZoo IPN (public; cverify is verified inside the controller).
-Route::post('/jvzoo/ipn', [\App\Http\Controllers\Api\JvzooIpnController::class, 'handle'])->middleware('throttle:120,1');
+// JVZoo IPN (public; cverify is verified inside the controller). No route
+// throttle: valid IPNs are unlimited, failed signatures are limited per IP.
+Route::post('/jvzoo/ipn', [\App\Http\Controllers\Api\JvzooIpnController::class, 'handle']);
 
 // Set-password link sent to new JVZoo buyers (public, token-verified).
 Route::post('/set-password', [AuthController::class, 'setPassword'])->middleware('throttle:10,1');
+Route::post('/set-password/resend', [AuthController::class, 'resendSetPassword'])->middleware('throttle:5,1');
 
 // Protected routes
 Route::middleware(['auth:sanctum', 'throttle:api'])->group(function () {

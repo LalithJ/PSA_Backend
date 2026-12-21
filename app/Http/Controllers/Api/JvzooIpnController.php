@@ -10,6 +10,7 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\RateLimiter;
 
 /**
  * JVZIPN v1 endpoint.
@@ -31,14 +32,39 @@ class JvzooIpnController extends Controller
 
     public function handle(Request $request): JsonResponse
     {
+        // Never verify against an empty secret: refuse with a 5xx and alert so
+        // JVZoo retries once the configuration is fixed.
+        if (trim((string) config('jvzoo.ipn_secret')) === '') {
+            Log::error('JVZoo IPN: JVZOO_IPN_SECRET is not configured; refusing to verify.');
+            $this->unfulfilled->alert('jvzoo', 'ipn-config', 'ipn', ['reason' => 'missing_ipn_secret']);
+
+            return response()->json(['message' => 'IPN not configured'], 500);
+        }
+
         $payload = $request->all();
 
         if (! $this->verifier->verify($payload)) {
+            // Failed signatures are rate-limited per IP; valid IPNs are not.
+            $key = 'jvzoo-ipn-bad:' . $request->ip();
+            RateLimiter::hit($key, 3600);
+            $attempts = RateLimiter::attempts($key);
+
+            if ($attempts === 5) {
+                $this->unfulfilled->alert('jvzoo', 'bad-signature:' . $request->ip(), 'ipn', [
+                    'reason' => 'repeated_bad_signatures',
+                    'metadata' => ['ip' => $request->ip(), 'attempts' => $attempts],
+                ]);
+            }
+
             Log::warning('JVZoo IPN: invalid cverify', [
                 'ip' => $request->ip(),
                 'receipt' => $payload['ctransreceipt'] ?? null,
                 'type' => $payload['ctransaction'] ?? null,
             ]);
+
+            if (RateLimiter::tooManyAttempts($key, 30)) {
+                return response()->json(['message' => 'Too many invalid requests'], 429);
+            }
 
             return response()->json(['message' => 'Invalid signature'], 403);
         }

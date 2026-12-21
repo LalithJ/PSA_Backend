@@ -142,9 +142,43 @@ class AuthController extends Controller
 
     public function profile(Request $request): JsonResponse
     {
-        return response()->json(
-            $request->user()->load(['profile', 'plan'])
-        );
+        $user = $request->user()->load(['profile', 'plan']);
+
+        $product = $user->subscription_product_id
+            ? config('jvzoo.products.' . $user->subscription_product_id)
+            : null;
+
+        return response()->json(array_merge($user->toArray(), [
+            // Configured product price (not the raw ctransamount) until the
+            // JVZoo amount format is settled.
+            'subscription' => [
+                'source' => $user->subscription_source,
+                'product_id' => $user->subscription_product_id,
+                'price' => is_array($product) ? ($product['price'] ?? null) : null,
+                'currency' => $user->subscription_currency,
+                'expires_at' => $user->subscription_expires_at?->toIso8601String(),
+                'suspended_at' => $user->suspended_at?->toIso8601String(),
+            ],
+        ]));
+    }
+
+    /**
+     * Re-send the set-password link. Identical response whether or not the
+     * address exists (no account enumeration).
+     */
+    public function resendSetPassword(Request $request, \App\Services\Accounts\SetPasswordLink $links): JsonResponse
+    {
+        $data = $request->validate(['email' => 'required|email']);
+
+        $user = \App\Models\User::whereRaw('LOWER(email) = ?', [strtolower($data['email'])])->first();
+
+        if ($user) {
+            $links->send($user);
+        }
+
+        return response()->json([
+            'message' => 'If that address has an account, a new link has been sent.',
+        ]);
     }
 
     public function logout(Request $request): JsonResponse

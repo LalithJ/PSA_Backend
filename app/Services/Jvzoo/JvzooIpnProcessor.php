@@ -4,12 +4,10 @@ namespace App\Services\Jvzoo;
 
 use App\Models\SubscriptionPlan;
 use App\Models\User;
+use App\Services\Accounts\SetPasswordLink;
 use App\Services\Payments\UnfulfilledPayments;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
-use Illuminate\Support\Facades\Log;
-use Illuminate\Support\Facades\Mail;
-use Illuminate\Support\Facades\Password;
 use Illuminate\Support\Str;
 
 /**
@@ -27,8 +25,10 @@ use Illuminate\Support\Str;
  */
 class JvzooIpnProcessor
 {
-    public function __construct(private UnfulfilledPayments $unfulfilled)
-    {
+    public function __construct(
+        private UnfulfilledPayments $unfulfilled,
+        private SetPasswordLink $setPasswordLink,
+    ) {
     }
 
     public function process(array $payload, string $eventKey): string
@@ -74,6 +74,31 @@ class JvzooIpnProcessor
 
     private function resolveUser(array $payload): ?User
     {
+        // Upsell: the parent receipt (cupsellreceipt) identifies the original
+        // purchase, which is where the buyer's account lives.
+        $parentReceipt = trim((string) ($payload['cupsellreceipt'] ?? ''));
+
+        if ($parentReceipt !== '') {
+            $parent = DB::table('jvzoo_ipn_events')
+                ->where('receipt', $parentReceipt)
+                ->where('transaction_type', 'SALE')
+                ->orderBy('id')
+                ->first();
+
+            if ($parent) {
+                $parentPayload = json_decode((string) $parent->payload, true) ?: [];
+                $user = $this->resolveUserByVendorOrEmail($parentPayload);
+                if ($user) {
+                    return $user;
+                }
+            }
+        }
+
+        return $this->resolveUserByVendorOrEmail($payload);
+    }
+
+    private function resolveUserByVendorOrEmail(array $payload): ?User
+    {
         $candidate = trim((string) ($payload['cvendthru'] ?? ''));
 
         if ($candidate !== '' && ctype_digit($candidate)) {
@@ -94,6 +119,16 @@ class JvzooIpnProcessor
         $renewalDays = $product['renewal_days'] ?? null;
         $days = $initialDays > 0 ? $initialDays : (int) ($renewalDays ?? 30);
         $expiresAt = now()->addDays($days);
+
+        // A lower-tier SALE never downgrades a higher-tier account.
+        if ($user && $this->tier($plan->slug) < $this->tier($user->plan?->slug)) {
+            return 'ignored';
+        }
+
+        // A SALE never shortens an existing (longer) expiry.
+        if ($user && $user->subscription_expires_at && $user->subscription_expires_at->gt($expiresAt)) {
+            $expiresAt = $user->subscription_expires_at->copy();
+        }
 
         $attributes = [
             'subscription_plan_id' => $plan->id,
@@ -140,7 +175,7 @@ class JvzooIpnProcessor
             return $user;
         });
 
-        $this->sendSetPasswordMail($user);
+        $this->setPasswordLink->send($user);
 
         return 'processed';
     }
@@ -154,7 +189,27 @@ class JvzooIpnProcessor
         $renewalDays = $product['renewal_days'] ?? null;
 
         if ($renewalDays === null) {
-            return 'ignored'; // never renews
+            // A BILL for a product configured as non-rebilling is a config or
+            // product-setup mismatch: flag it instead of silently ignoring it.
+            $this->unfulfilled->record('jvzoo', $eventKey, 'jvzoo_ipn', [
+                'event_type' => $type,
+                'reference' => (string) ($payload['ctransreceipt'] ?? ''),
+                'metadata' => ['product_id' => $payload['cproditem'] ?? null, 'reason_detail' => 'non_rebilling_product'],
+                'reason' => 'non_rebilling_product',
+            ]);
+
+            return 'ignored';
+        }
+
+        if (! $this->isCurrentProduct($user, (string) ($payload['cproditem'] ?? ''), $plan)) {
+            $this->unfulfilled->record('jvzoo', $eventKey, 'jvzoo_ipn', [
+                'event_type' => $type,
+                'reference' => (string) ($payload['ctransreceipt'] ?? ''),
+                'metadata' => ['product_id' => $payload['cproditem'] ?? null, 'current_product_id' => $user->subscription_product_id],
+                'reason' => 'bill_for_other_product',
+            ]);
+
+            return 'ignored';
         }
 
         $base = $user->subscription_expires_at && $user->subscription_expires_at->isFuture()
@@ -223,30 +278,15 @@ class JvzooIpnProcessor
         return is_numeric($raw) ? (float) $raw : null;
     }
 
+    private function tier(?string $slug): int
+    {
+        return (int) (config('jvzoo.plan_tiers')[$slug] ?? 0);
+    }
+
     private function splitName(string $name): array
     {
         $parts = preg_split('/\s+/', trim($name), 2, PREG_SPLIT_NO_EMPTY);
 
         return [$parts[0] ?? null, $parts[1] ?? null];
-    }
-
-    private function sendSetPasswordMail(User $user): void
-    {
-        try {
-            $token = Password::broker()->createToken($user);
-            $url = config('jvzoo.set_password_url') . '?' . http_build_query([
-                'token' => $token,
-                'email' => $user->email,
-            ]);
-
-            Mail::raw(
-                "Welcome! Set your password here: {$url}",
-                function ($message) use ($user) {
-                    $message->to($user->email)->subject('Set your password');
-                }
-            );
-        } catch (\Throwable $e) {
-            Log::error('set-password mail failed', ['user_id' => $user->id, 'error' => $e->getMessage()]);
-        }
     }
 }

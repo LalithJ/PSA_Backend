@@ -37,13 +37,24 @@ return [
     */
 
     'products' => [
-        // 'PRODUCT_ID_STARTER' => ['plan' => 'starter', 'initial_days' => 7, 'renewal_days' => 30, 'grace_days' => 0],
-        // 'PRODUCT_ID_PRO' => ['plan' => 'pro', 'initial_days' => 0, 'renewal_days' => 30, 'grace_days' => 0],
-        // 'PRODUCT_ID_ENTERPRISE' => ['plan' => 'enterprise', 'initial_days' => 0, 'renewal_days' => 30, 'grace_days' => 0],
+        // A product is a TRIAL when initial_days > 0 (SALE expiry = now + initial_days).
+        // renewal_days = null means "never renews" (one-time / trial that ends),
+        // so a BILL for it is flagged. price is the configured display price.
+        // 'PRODUCT_ID_STARTER_TRIAL' => ['plan' => 'starter', 'initial_days' => 7, 'renewal_days' => null, 'grace_days' => 0, 'price' => 3.00],
+        // 'PRODUCT_ID_STARTER_MONTHLY' => ['plan' => 'starter', 'initial_days' => 0, 'renewal_days' => 30, 'grace_days' => 0, 'price' => 9.00],
+        // 'PRODUCT_ID_PRO' => ['plan' => 'pro', 'initial_days' => 0, 'renewal_days' => 30, 'grace_days' => 0, 'price' => 39.00],
+        // 'PRODUCT_ID_ENTERPRISE' => ['plan' => 'enterprise', 'initial_days' => 0, 'renewal_days' => 30, 'grace_days' => 0, 'price' => 79.00],
     ],
 
     // Grace days used when the user's plan has no product mapping.
     'default_grace_days' => (int) env('JVZOO_GRACE_DAYS', 0),
+
+    // Plan ranking for "a lower-tier event never downgrades a higher tier".
+    'plan_tiers' => [
+        'starter' => 1,
+        'pro' => 2,
+        'enterprise' => 3,
+    ],
 
     // Frontend page the set-password e-mail links to (SPA adds the query string).
     'set_password_url' => env('SET_PASSWORD_URL', rtrim((string) env('FRONTEND_URL', ''), '/') . '/set-password'),

@@ -36,6 +36,8 @@ class User extends Authenticatable
     protected $hidden = [
         'password',
         'remember_token',
+        // Raw JVZoo amount — the API exposes the configured product price instead.
+        'subscription_price_paid',
     ];
 
     protected $casts = [
