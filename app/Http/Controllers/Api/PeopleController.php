@@ -150,21 +150,22 @@ class PeopleController extends Controller
         // Filters
         if (!empty($validated['name'])) {
             // 1. Split the name into parts (e.g., ["Wasim", "Jabbar"])
-            $nameParts = explode(' ', trim($validated['name']));
+            $nameParts = preg_split('/\s+/u', trim($validated['name']), -1, PREG_SPLIT_NO_EMPTY);
 
             $query->where(function ($q) use ($nameParts) {
                 foreach ($nameParts as $part) {
+                    $pattern = '%' . $this->escapeLike($part) . '%';
                     // 2. Ensure each part of the search exists in either first or last name
-                    $q->where(function ($inner) use ($part) {
-                        $inner->where('first_name', 'like', "%{$part}%")
-                            ->orWhere('last_name', 'like', "%{$part}%");
+                    $q->where(function ($inner) use ($pattern) {
+                        $inner->whereRaw("first_name LIKE ? ESCAPE '!'", [$pattern])
+                            ->orWhereRaw("last_name LIKE ? ESCAPE '!'", [$pattern]);
                     });
                 }
             });
         }
 
         if (!empty($validated['company'])) {
-            $query->where('company', 'like', "%{$validated['company']}%");
+            $query->whereRaw("company LIKE ? ESCAPE '!'", ['%' . $this->escapeLike($validated['company']) . '%']);
         }
 
         if (!empty($validated['title'])) {
@@ -173,7 +174,7 @@ class PeopleController extends Controller
             foreach ($titleTerms as $titleTerm) {
                 $titleTerm = trim($titleTerm, " \t\n\r\0\x0B,;");
                 if ($titleTerm !== '') {
-                    $query->where('position', 'like', "%{$titleTerm}%");
+                    $query->whereRaw("position LIKE ? ESCAPE '!'", ['%' . $this->escapeLike($titleTerm) . '%']);
                 }
             }
         }
@@ -289,7 +290,9 @@ class PeopleController extends Controller
             'searchJobUuid' => $created['jobUuid'],
             'jobUuid' => $created['jobUuid'],       // keep alias field so React's poll path still works during cutover
             'message' => $created['reused']
-                ? 'An identical search is already running; subscribed to it to avoid a duplicate.'
+                ? ((in_array($created['status'] ?? null, [\App\Models\SearchJob::STATUS_PENDING, \App\Models\SearchJob::STATUS_RUNNING], true))
+                    ? 'An identical search is already running; subscribed to it to avoid a duplicate.'
+                    : 'An identical search already exists; reusing its results.')
                 : 'No local results found. Background search initiated.',
         ], 202);
     }
@@ -404,6 +407,15 @@ class PeopleController extends Controller
                 $locationQuery->orWhereIn(\DB::raw('UPPER(country_code)'), ['GB', 'UK', 'GBR']);
             }
         });
+    }
+
+    /**
+     * Escape LIKE wildcards so user input cannot turn into '%' / '_' scans.
+     * Pair with ESCAPE '!' in the SQL (same convention as whereLocationComponent).
+     */
+    private function escapeLike(string $term): string
+    {
+        return str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $term);
     }
 
     private function whereLocationComponent($query, string $column, string $term): void

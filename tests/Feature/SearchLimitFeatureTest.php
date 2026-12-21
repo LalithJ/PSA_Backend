@@ -306,6 +306,51 @@ class SearchLimitFeatureTest extends TestCase
             ->assertJsonPath('meta.total', 10);
     }
 
+    /**
+     * N5: LIKE wildcards in user input must be escaped. Before the fix a
+     * search for '%' matched every person locally.
+     */
+    public function test_wildcard_characters_are_escaped_in_local_search(): void
+    {
+        $user = $this->userOn('starter');
+        $this->seedPeople(5);
+
+        $this->search($user, ['company' => '', 'name' => '%'])
+            ->assertOk()
+            ->assertJsonPath('type', 'no_results');
+
+        $this->search($user, ['company' => '', 'name' => '_'])
+            ->assertOk()
+            ->assertJsonPath('type', 'no_results');
+
+        // A literal '%' inside a real name still matches.
+        Person::create([
+            'id' => 'person-percent',
+            'first_name' => '100%',
+            'last_name' => 'Real',
+            'company' => 'Acme Ltd',
+        ]);
+
+        $this->search($user, ['company' => '', 'name' => '100%'])
+            ->assertOk()
+            ->assertJsonPath('type', 'local_search')
+            ->assertJsonCount(1, 'results');
+    }
+
+    /**
+     * N5: repeated spaces must not create empty LIKE terms (LIKE '%%').
+     */
+    public function test_multiple_spaces_in_name_do_not_produce_empty_terms(): void
+    {
+        $user = $this->userOn('starter');
+        $this->seedPeople(3);
+
+        $this->search($user, ['company' => '', 'name' => 'Person1  Test'])
+            ->assertOk()
+            ->assertJsonPath('type', 'local_search')
+            ->assertJsonCount(1, 'results');
+    }
+
     public function test_uk_location_alias_matches_country_without_matching_city_substrings(): void
     {
         $user = $this->userOn('starter');

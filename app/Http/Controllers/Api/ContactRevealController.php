@@ -10,7 +10,8 @@ use App\Models\EmailScraperJob;
  use App\Models\Person;
  use App\Models\CreditTransaction;
  use App\Models\User;
- use App\Services\CreditService;
+ use App\Services\ContactMessageContextBuilder;
+use App\Services\CreditService;
  use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
  
@@ -30,7 +31,7 @@ use Illuminate\Support\Str;
          $totalCredits = $user->reveal_monthly_credits + $user->reveal_topup_credits;
  
          // If contact exists already in DB
-         if (!empty($contactValue)) {
+         if ($this->hasContactValue($person, $type)) {
  
              $actualCost = $cost;
  
@@ -52,6 +53,27 @@ use Illuminate\Support\Str;
      /**
       * SAFE REVEAL LOGIC (CONCURRENCY SAFE)
       */
+     /**
+      * True when the person actually carries a revealable value. PHP's
+      * !empty() treats the JSON-encoded empties ('[]', '""', 'null') and
+      * whitespace as values, which charged a credit and returned '[]'.
+      */
+     private function hasContactValue(Person $person, string $type): bool
+     {
+         if ($type === 'email') {
+             $emails = array_filter(
+                 app(ContactMessageContextBuilder::class)->emailsFor($person),
+                 fn ($e) => !in_array($e, ['""', 'null'], true),
+             );
+
+             return $emails !== [];
+         }
+
+         $value = trim((string) $person->{$type});
+
+         return $value !== '' && !in_array($value, ['[]', '""', 'null'], true);
+     }
+
      private function processReveal($userId, $person, $type, $cost, $value)
      {
          return DB::transaction(function () use ($userId, $person, $type, $cost, $value) {
