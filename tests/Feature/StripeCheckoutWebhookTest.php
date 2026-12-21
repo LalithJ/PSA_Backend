@@ -763,6 +763,70 @@ class StripeCheckoutWebhookTest extends TestCase
         $this->assertSame(300, $user->ai_gen_monthly_credits);
     }
 
+    public function test_webhook_subscription_with_missing_plan_is_dead_lettered(): void
+    {
+        $user = $this->makeUser();
+
+        $event = [
+            'id' => 'evt_test_sub_missing_plan',
+            'object' => 'event',
+            'type' => 'checkout.session.completed',
+            'data' => [
+                'object' => [
+                    'id' => 'cs_test_sub_missing_plan',
+                    'object' => 'checkout.session',
+                    'payment_status' => 'paid',
+                    'metadata' => [
+                        'user_id' => (string) $user->id,
+                        'plan_id' => '999999',
+                    ],
+                ],
+            ],
+        ];
+
+        $signed = $this->signedPayload($event);
+        $this->postRaw('/api/stripe/webhook', $signed['payload'], $signed['header'])->assertOk();
+
+        $this->assertDatabaseHas('payment_unfulfilled_events', [
+            'provider' => 'stripe',
+            'event_id' => 'evt_test_sub_missing_plan',
+            'event_kind' => 'subscription',
+            'reason' => 'missing_plan',
+            'status' => 'pending',
+        ]);
+    }
+
+    public function test_webhook_subscription_with_missing_user_is_dead_lettered(): void
+    {
+        $starter = SubscriptionPlan::where('slug', 'starter')->first();
+
+        $event = [
+            'id' => 'evt_test_sub_missing_user',
+            'object' => 'event',
+            'type' => 'checkout.session.completed',
+            'data' => [
+                'object' => [
+                    'id' => 'cs_test_sub_missing_user',
+                    'object' => 'checkout.session',
+                    'payment_status' => 'paid',
+                    'metadata' => [
+                        'plan_id' => (string) $starter->id,
+                    ],
+                ],
+            ],
+        ];
+
+        $signed = $this->signedPayload($event);
+        $this->postRaw('/api/stripe/webhook', $signed['payload'], $signed['header'])->assertOk();
+
+        $this->assertDatabaseHas('payment_unfulfilled_events', [
+            'provider' => 'stripe',
+            'event_id' => 'evt_test_sub_missing_user',
+            'event_kind' => 'subscription',
+            'reason' => 'missing_user',
+        ]);
+    }
+
     public function test_webhook_invalid_signature_returns_400(): void
     {
         $user = $this->makeUser();

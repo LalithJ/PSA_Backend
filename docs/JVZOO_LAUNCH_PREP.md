@@ -138,7 +138,7 @@ Gated = `subscription.active` middleware (403 `subscription_expired` when expire
 - The expiry gate also blocks when `suspended_at` is set, regardless of expiry or grace days; grace days
   are resolved from `subscription_product_id` (fallback: plan, then `default_grace_days`).
 
-## 6. Production SQL for migrations 000005–000007 (manual alternative to `php artisan migrate --force`)
+## 6. Production SQL for migrations 000005-000008 (manual alternative to `php artisan migrate --force`)
 
 Take a DB backup first. All additive (new columns / new tables).
 

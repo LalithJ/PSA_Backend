@@ -96,7 +96,7 @@ class StripeWebhookController extends Controller
             if (!empty($metadata['package_id'])) {
                 $this->fulfilTopUp($session, $metadata, $eventId, (string) $event->type);
             } elseif (!empty($metadata['plan_id'])) {
-                $this->fulfilSubscription($metadata);
+                $this->fulfilSubscription($metadata, $eventId, (string) $event->type);
             }
         } catch (\Throwable $e) {
             // Release the claim so Stripe's retry can fulfil the event. If the
@@ -185,8 +185,11 @@ class StripeWebhookController extends Controller
 
     /**
      * Assign the user to the confirmed subscription plan and reset allowances.
+     *
+     * A missing plan or user id is dead-lettered (event_kind: subscription)
+     * before returning 200, so a paid subscription is never lost silently.
      */
-    private function fulfilSubscription($metadata): void
+    private function fulfilSubscription($metadata, string $eventId = '', string $eventType = ''): void
     {
         $plan = SubscriptionPlan::find((int) $metadata['plan_id']);
         $userId = (int) ($metadata['user_id'] ?? null);
@@ -195,6 +198,16 @@ class StripeWebhookController extends Controller
             Log::warning('Stripe webhook: subscription metadata incomplete; no plan applied.', [
                 'plan_id' => $metadata['plan_id'] ?? null,
                 'user_id' => $metadata['user_id'] ?? null,
+            ]);
+
+            $this->unfulfilled->record('stripe', $eventId, 'subscription', [
+                'event_type' => $eventType,
+                'reference' => (string) ($metadata['plan_id'] ?? ''),
+                'metadata' => [
+                    'plan_id' => $metadata['plan_id'] ?? null,
+                    'user_id' => $metadata['user_id'] ?? null,
+                ],
+                'reason' => !$plan ? 'missing_plan' : 'missing_user',
             ]);
 
             return;
