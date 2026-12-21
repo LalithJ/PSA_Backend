@@ -3,6 +3,8 @@
 Status: **design proposal, no code written**. Facts below were read from the current branch
 (`audit/post-merge-polish` @ `e467054`). JVZoo-side details are NOT verified — no JVZoo
 documentation is in the repo; anything about IPN fields/signature is marked **NEEDS JVZOO DOC**.
+See `docs/JVZOO_IPN_FACTS.md` for the JVZoo product/funnel/IPN facts collected so far
+(Auto-Cancel, one-click upsell, trials, transaction types, cancel-vs-refund rules).
 
 ## 1. Feasibility — yes
 
@@ -87,14 +89,17 @@ release the claim and return 500 so JVZoo retries.
   credits for free); (3) generate and e-mail a password (weakest).
 - If anything in the transaction fails → release claim, dead-letter, 500 → JVZoo retries.
 
-**Recurring payments**: JVZoo sends an IPN per recurring billing event → reset the monthly
-credits and extend `subscription_expires_at` by the cycle (this doubles as the missing monthly
-reset job). Requires a distinct `event_kind`/`event_type` and a product→cycle mapping.
+**Recurring payments**: JVZoo sends an IPN per recurring billing event (`BILL`) → reset the
+monthly credits and extend `subscription_expires_at` by the cycle (this doubles as the missing
+monthly reset job). Requires a distinct `event_kind`/`event_type` and a product→cycle mapping.
 
-**Refunds / chargebacks**: record the event, then (proposal) downgrade the user to the lowest
-active plan (or a `suspended` state) at period end and leave consumed credits alone; do not
-claw back top-ups automatically. Needs JVZoo's refund/chargeback IPN field names and the
-business rule from the owner.
+**Cancel / refund / chargeback** (see `JVZOO_IPN_FACTS.md`):
+- `CANCEL-REBILL` = access continues to the end of the paid period — only suspend/downgrade
+  if the cancelled product is the plan the user currently holds (an Auto-Cancel Starter
+  cancel must never suspend a Pro user).
+- `RFND` / `CGBK` = suspend/downgrade immediately; record the event.
+- `BILL` failure handling is set per product on JVZoo (choose "Cancel" so a cancel IPN is sent).
+- Upsell IPNs carry the parent receipt number — link the upsell to the original purchase.
 
 **Failure recording / alerting** (same pattern as F6, one shared table):
 `payment_unfulfilled_events` — see §4. Row written before returning 200; if the insert itself
