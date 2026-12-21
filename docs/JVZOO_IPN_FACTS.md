@@ -48,7 +48,37 @@ the IPN spec from **our own vendor account** (v1 vs v2 field names differ).
 4. **Upsell**: use the parent receipt number to link the upsell to the original purchase, so
    one user/plan change is not treated as two unrelated sales.
 
-## 4. Still to confirm from the vendor account / product editor
+## 4. Research findings (2026-12-21, agent007)
+
+Verified from public sources (JVZoo's own help pages are Cloudflare-blocked from here):
+
+- **cverify algorithm — CONFIRMED by two independent implementations** (gist `OffS3c/fd9d95eb…`
+  which cites the official JVZoo article `jvzoo.zendesk.com/hc/en-us/articles/206456857`, and
+  the PHP reference gist `bryanmc/5528327`):
+  1. take every POST field except `cverify`;
+  2. sort the field **names** alphabetically;
+  3. concatenate each value followed by `|` (`v1|v2|…|`);
+  4. append the secret key (the JVZIPN secret from the seller account);
+  5. `sha1` of the UTF-8 string, take the **first 8 hex characters, uppercased**;
+  6. compare with `cverify` (constant-time compare).
+  No JVZoo API lookup is involved — the earlier API-lookup idea was wrong.
+- **v1 field names** (from the reference mock request): `ccustname`, `ccuststate`, `ccustcc`,
+  `ccustemail`, `cproditem`, `cprodtitle`, `cprodtype`, `ctransaction`, `ctransaffiliate`,
+  `ctransamount`, `ctranspaymentmethod`, `ctransvendor`, `ctransreceipt`, `cupsellreceipt`,
+  `caffitid`, `cvendthru`, `ctranstime`, `cverify`. **`ctransaction` is the transaction TYPE**
+  (`SALE`, `RFND`, …) in v1 — not an id — so the idempotency key must combine
+  `ctransreceipt` + `ctransaction` + `ctranstime`.
+- **JVZIPN v2 exists** (JVZoo blog, Nov 2025): explicit field names (`customer_email`,
+  `product_id`, `transaction_type`, `status`, `transactionPayouts`), “signature verification
+  model remains unchanged”, and **v1 is supported indefinitely**. v2 docs live on
+  `jvzoosupport.com` (blocked from here). Decide v1 vs v2 from what the seller dashboard
+  actually offers under External Program Integration.
+- **Not verifiable from here** (official article blocked): the v1 resend policy (“hourly for
+  72 h”), whether `ctransamount` is in pennies or dollars, and the full event-type list
+  (`SALE`, `BILL`, `RFND`, `CGBK`, `INSF`, `CANCEL-REBILL`, `UNCANCEL-REBILL` — third-party
+  summaries only). Confirm with the dashboard's test IPN before coding the mapping.
+
+## 5. Still to confirm from the vendor account / product editor
 
 - Exact IPN version (v1 vs v2) and the real field names + signature/verification method.
 - Whether Auto-Cancel actually emits `CANCEL-REBILL` for the Starter trial, and its ordering
