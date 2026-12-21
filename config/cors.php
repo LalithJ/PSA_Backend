@@ -8,7 +8,9 @@ return [
     ))),
     'allowed_methods' => ['*'],
     'allowed_headers' => ['*'],
-    'exposed_headers' => [],
+    // Content-Disposition is read by the SPA to name downloaded exports
+    // (ExportManager fetches the file as a Blob with a bearer token).
+    'exposed_headers' => ['Content-Disposition'],
     'max_age' => 0,
     'supports_credentials' => true,
 ];

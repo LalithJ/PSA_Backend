@@ -183,6 +183,25 @@ class ExportFeatureTest extends TestCase
         $this->assertStringContainsString('john@acme.com', $response->streamedContent());
     }
 
+    /**
+     * C3 contract: the SPA downloads the file with a bearer token, reads the
+     * filename from Content-Disposition and saves the body as a Blob. The
+     * header must therefore be present and carry the file extension.
+     */
+    public function test_owner_download_exposes_content_disposition_filename(): void
+    {
+        $owner = $this->makeUser();
+        $export = $this->makeExport($owner);
+
+        $response = $this->actingAs($owner, 'sanctum')
+            ->get("/api/exports/{$export->id}/download");
+
+        $response->assertOk();
+        $disposition = (string) $response->headers->get('content-disposition');
+        $this->assertStringContainsString('attachment', $disposition);
+        $this->assertStringContainsString('export.csv', $disposition);
+    }
+
     public function test_expired_export_download_returns_410(): void
     {
         $owner = $this->makeUser();
