@@ -136,8 +136,8 @@ class StripeCheckoutWebhookTest extends TestCase
 
         $now = now();
         $plans = [
-            ['slug' => 'starter', 'code' => 'starter', 'name' => 'Starter', 'reveal_monthly_credits' => 300, 'monthly_search_limit' => 1000, 'daily_search_limit' => 200, 'ai_gen_limit' => 100, 'max_results_per_query' => 30, 'price' => 19.00, 'annual_price' => 190.00, 'currency' => 'USD', 'stripe_monthly_price_id' => 'price_start_m', 'stripe_annual_price_id' => 'price_start_a', 'is_active' => true, 'payment_gateway_required' => true, 'created_at' => $now, 'updated_at' => $now],
-            ['slug' => 'pro', 'code' => 'pro', 'name' => 'Pro', 'reveal_monthly_credits' => 1000, 'monthly_search_limit' => 10000, 'daily_search_limit' => 800, 'ai_gen_limit' => 300, 'max_results_per_query' => 50, 'price' => 49.00, 'annual_price' => 490.00, 'currency' => 'USD', 'stripe_monthly_price_id' => 'price_pro_m', 'stripe_annual_price_id' => 'price_pro_a', 'is_active' => true, 'payment_gateway_required' => false, 'created_at' => $now, 'updated_at' => $now],
+            ['slug' => 'starter', 'code' => 'starter', 'name' => 'Starter', 'reveal_monthly_credits' => 300, 'monthly_search_limit' => 1000, 'daily_search_limit' => 200, 'ai_gen_limit' => 300, 'max_results_per_query' => 30, 'price' => 9.00, 'annual_price' => 0.00, 'currency' => 'USD', 'stripe_monthly_price_id' => 'price_start_m', 'stripe_annual_price_id' => 'price_start_a', 'is_active' => true, 'payment_gateway_required' => true, 'created_at' => $now, 'updated_at' => $now],
+            ['slug' => 'pro', 'code' => 'pro', 'name' => 'Pro', 'reveal_monthly_credits' => 1000, 'monthly_search_limit' => 10000, 'daily_search_limit' => 800, 'ai_gen_limit' => 1000, 'max_results_per_query' => 50, 'price' => 39.00, 'annual_price' => 0.00, 'currency' => 'USD', 'stripe_monthly_price_id' => 'price_pro_m', 'stripe_annual_price_id' => 'price_pro_a', 'is_active' => true, 'payment_gateway_required' => false, 'created_at' => $now, 'updated_at' => $now],
         ];
         foreach ($plans as $p) {
             SubscriptionPlan::create($p);
@@ -488,7 +488,7 @@ class StripeCheckoutWebhookTest extends TestCase
         $user->refresh();
         $this->assertSame($starter->id, $user->subscription_plan_id);
         $this->assertSame(300, $user->reveal_monthly_credits);
-        $this->assertSame(100, $user->ai_gen_monthly_credits);
+        $this->assertSame(300, $user->ai_gen_monthly_credits);
     }
 
     public function test_webhook_invalid_signature_returns_400(): void

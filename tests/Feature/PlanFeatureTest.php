@@ -91,9 +91,9 @@ class PlanFeatureTest extends TestCase
 
         $now = now();
         $plans = [
-            ['slug' => 'starter', 'code' => 'starter', 'name' => 'Starter', 'reveal_monthly_credits' => 300, 'monthly_search_limit' => 1000, 'ai_gen_limit' => 100, 'max_results_per_query' => 30, 'price' => 19.00, 'annual_price' => 190.00, 'currency' => 'USD', 'is_active' => true, 'created_at' => $now, 'updated_at' => $now],
-            ['slug' => 'pro', 'code' => 'pro', 'name' => 'Pro', 'reveal_monthly_credits' => 1000, 'monthly_search_limit' => 10000, 'ai_gen_limit' => 300, 'max_results_per_query' => 50, 'price' => 49.00, 'annual_price' => 490.00, 'currency' => 'USD', 'is_active' => true, 'created_at' => $now, 'updated_at' => $now],
-            ['slug' => 'enterprise', 'code' => 'enterprise', 'name' => 'Enterprise', 'reveal_monthly_credits' => 5000, 'monthly_search_limit' => 50000, 'ai_gen_limit' => 1000, 'max_results_per_query' => 70, 'price' => 99.00, 'annual_price' => 990.00, 'currency' => 'USD', 'is_active' => true, 'created_at' => $now, 'updated_at' => $now],
+            ['slug' => 'starter', 'code' => 'starter', 'name' => 'Starter', 'reveal_monthly_credits' => 300, 'monthly_search_limit' => 1000, 'ai_gen_limit' => 300, 'max_results_per_query' => 30, 'price' => 9.00, 'annual_price' => 0.00, 'currency' => 'USD', 'is_active' => true, 'created_at' => $now, 'updated_at' => $now],
+            ['slug' => 'pro', 'code' => 'pro', 'name' => 'Pro', 'reveal_monthly_credits' => 1000, 'monthly_search_limit' => 10000, 'ai_gen_limit' => 1000, 'max_results_per_query' => 50, 'price' => 39.00, 'annual_price' => 0.00, 'currency' => 'USD', 'is_active' => true, 'created_at' => $now, 'updated_at' => $now],
+            ['slug' => 'enterprise', 'code' => 'enterprise', 'name' => 'Enterprise', 'reveal_monthly_credits' => 5000, 'monthly_search_limit' => 50000, 'ai_gen_limit' => 1000, 'max_results_per_query' => 70, 'price' => 79.00, 'annual_price' => 0.00, 'currency' => 'USD', 'is_active' => true, 'created_at' => $now, 'updated_at' => $now],
             ['slug' => 'inactive', 'code' => 'inactive', 'name' => 'Inactive', 'reveal_monthly_credits' => 1, 'monthly_search_limit' => 1, 'ai_gen_limit' => 1, 'max_results_per_query' => 1, 'price' => 1.00, 'annual_price' => 1.00, 'currency' => 'USD', 'is_active' => false, 'created_at' => $now, 'updated_at' => $now],
         ];
         foreach ($plans as $p) {
@@ -101,9 +101,9 @@ class PlanFeatureTest extends TestCase
         }
     }
 
-    private function makeUser(): User
+    private function makeUser(bool $admin = false): User
     {
-        return User::create([
+        $user = User::create([
             'name' => 'Tester',
             'email' => fake()->unique()->safeEmail(),
             'password' => bcrypt('secret'),
@@ -111,6 +111,12 @@ class PlanFeatureTest extends TestCase
             'reveal_monthly_credits' => 5,
             'ai_gen_monthly_credits' => 0,
         ]);
+
+        if ($admin) {
+            config(['auth.admin_emails' => [$user->email]]);
+        }
+
+        return $user;
     }
 
     private function authHeaders(User $user): array
@@ -130,17 +136,34 @@ class PlanFeatureTest extends TestCase
             ->assertJsonCount(3, 'plans')
             ->assertJsonPath('plans.0.slug', 'starter')
             ->assertJsonPath('plans.0.reveal_monthly_credits', 300)
-            ->assertJsonPath('plans.0.ai_gen_limit', 100)
+            ->assertJsonPath('plans.0.ai_gen_limit', 300)
             ->assertJsonPath('plans.0.max_results_per_query', 30)
-            ->assertJsonPath('plans.0.price_monthly', 19)
-            ->assertJsonPath('plans.0.price_annual', 190)
+            ->assertJsonPath('plans.0.price_monthly', 9)
+            ->assertJsonPath('plans.0.price_annual', 0)
             ->assertJsonPath('plans.0.currency', 'USD')
             ->assertJsonPath('plans.2.slug', 'enterprise');
     }
 
-    public function test_subscription_switch_sets_plan_and_resets_wallets(): void
+    public function test_non_admin_cannot_change_plan(): void
     {
         $user = $this->makeUser();
+
+        $this->putJson('/api/user/subscription', ['plan' => 'enterprise'], $this->authHeaders($user))
+            ->assertStatus(403)
+            ->assertJsonPath('code', 'plan_change_not_allowed');
+
+        $user->refresh();
+        $this->assertSame(
+            SubscriptionPlan::where('slug', 'starter')->value('id'),
+            $user->subscription_plan_id,
+            'A non-admin plan change must not be applied.'
+        );
+        $this->assertSame(5, $user->reveal_monthly_credits);
+    }
+
+    public function test_subscription_switch_sets_plan_and_resets_wallets(): void
+    {
+        $user = $this->makeUser(true);
 
         $this->putJson('/api/user/subscription', ['plan' => 'pro'], $this->authHeaders($user))
             ->assertOk();
@@ -149,12 +172,12 @@ class PlanFeatureTest extends TestCase
         $pro = SubscriptionPlan::where('slug', 'pro')->first();
         $this->assertSame($pro->id, $user->subscription_plan_id);
         $this->assertSame(1000, $user->reveal_monthly_credits);
-        $this->assertSame(300, $user->ai_gen_monthly_credits);
+        $this->assertSame(1000, $user->ai_gen_monthly_credits);
     }
 
     public function test_subscription_rejects_old_plan_slugs(): void
     {
-        $user = $this->makeUser();
+        $user = $this->makeUser(true);
 
         $this->putJson('/api/user/subscription', ['plan' => 'free'], $this->authHeaders($user))
             ->assertStatus(422);
@@ -168,7 +191,7 @@ class PlanFeatureTest extends TestCase
         $plan = SubscriptionPlan::where('slug', 'enterprise')->first();
         $plan->update(['payment_gateway_required' => true]);
 
-        $user = $this->makeUser();
+        $user = $this->makeUser(true);
 
         $this->putJson('/api/user/subscription', ['plan' => 'enterprise'], $this->authHeaders($user))
             ->assertOk()
@@ -185,7 +208,7 @@ class PlanFeatureTest extends TestCase
 
     public function test_plan_not_requiring_gateway_is_applied_immediately(): void
     {
-        $user = $this->makeUser();
+        $user = $this->makeUser(true);
 
         $this->putJson('/api/user/subscription', ['plan' => 'enterprise'], $this->authHeaders($user))
             ->assertOk()

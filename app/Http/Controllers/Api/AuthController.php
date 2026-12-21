@@ -16,6 +16,15 @@ class AuthController extends Controller
 {
     public function register(Request $request): JsonResponse
     {
+        // Accounts are onboarded through the JVZoo IPN. Public self-registration
+        // is closed unless REGISTRATION_ENABLED=true (local/dev only).
+        if (! config('auth.registration_enabled', false)) {
+            return response()->json([
+                'message' => 'Registration is closed. Accounts are created through the purchase flow.',
+                'code' => 'registration_closed',
+            ], 403);
+        }
+
         $data = $request->validate([
             'email' => 'required|email|unique:users,email',
             'password' => 'required|min:8|confirmed',

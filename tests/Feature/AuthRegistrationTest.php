@@ -23,6 +23,10 @@ class AuthRegistrationTest extends TestCase
     {
         parent::setUp();
 
+        // Public registration is closed by default (JVZoo onboarding); these
+        // tests exercise the enabled path explicitly.
+        config(['auth.registration_enabled' => true]);
+
         foreach (['personal_access_tokens', 'user_profiles', 'search_history', 'subscription_plans', 'users'] as $t) {
             Schema::dropIfExists($t);
         }
@@ -102,9 +106,9 @@ class AuthRegistrationTest extends TestCase
 
         $now = now();
         $plans = [
-            ['slug' => 'starter', 'code' => 'starter', 'name' => 'Starter', 'reveal_monthly_credits' => 300, 'monthly_search_limit' => 1000, 'daily_search_limit' => 200, 'ai_gen_limit' => 100, 'max_results_per_query' => 30, 'price' => 19.00, 'annual_price' => 190.00, 'currency' => 'USD', 'is_active' => true, 'payment_gateway_required' => false, 'created_at' => $now, 'updated_at' => $now],
-            ['slug' => 'pro', 'code' => 'pro', 'name' => 'Pro', 'reveal_monthly_credits' => 1000, 'monthly_search_limit' => 10000, 'daily_search_limit' => 800, 'ai_gen_limit' => 300, 'max_results_per_query' => 50, 'price' => 49.00, 'annual_price' => 490.00, 'currency' => 'USD', 'is_active' => true, 'payment_gateway_required' => false, 'created_at' => $now, 'updated_at' => $now],
-            ['slug' => 'enterprise', 'code' => 'enterprise', 'name' => 'Enterprise', 'reveal_monthly_credits' => 5000, 'monthly_search_limit' => 50000, 'daily_search_limit' => 2400, 'ai_gen_limit' => 1000, 'max_results_per_query' => 70, 'price' => 99.00, 'annual_price' => 990.00, 'currency' => 'USD', 'is_active' => true, 'payment_gateway_required' => false, 'created_at' => $now, 'updated_at' => $now],
+            ['slug' => 'starter', 'code' => 'starter', 'name' => 'Starter', 'reveal_monthly_credits' => 300, 'monthly_search_limit' => 1000, 'daily_search_limit' => 200, 'ai_gen_limit' => 300, 'max_results_per_query' => 30, 'price' => 9.00, 'annual_price' => 0.00, 'currency' => 'USD', 'is_active' => true, 'payment_gateway_required' => false, 'created_at' => $now, 'updated_at' => $now],
+            ['slug' => 'pro', 'code' => 'pro', 'name' => 'Pro', 'reveal_monthly_credits' => 1000, 'monthly_search_limit' => 10000, 'daily_search_limit' => 800, 'ai_gen_limit' => 1000, 'max_results_per_query' => 50, 'price' => 39.00, 'annual_price' => 0.00, 'currency' => 'USD', 'is_active' => true, 'payment_gateway_required' => false, 'created_at' => $now, 'updated_at' => $now],
+            ['slug' => 'enterprise', 'code' => 'enterprise', 'name' => 'Enterprise', 'reveal_monthly_credits' => 5000, 'monthly_search_limit' => 50000, 'daily_search_limit' => 2400, 'ai_gen_limit' => 1000, 'max_results_per_query' => 70, 'price' => 79.00, 'annual_price' => 0.00, 'currency' => 'USD', 'is_active' => true, 'payment_gateway_required' => false, 'created_at' => $now, 'updated_at' => $now],
         ];
         foreach ($plans as $p) {
             SubscriptionPlan::create($p);
@@ -124,6 +128,17 @@ class AuthRegistrationTest extends TestCase
         ], $overrides);
     }
 
+    public function test_registration_is_closed_when_the_flag_is_off(): void
+    {
+        config(['auth.registration_enabled' => false]);
+
+        $this->postJson('/api/register', $this->registerPayload())
+            ->assertStatus(403)
+            ->assertJsonPath('code', 'registration_closed');
+
+        $this->assertDatabaseCount('users', 0);
+    }
+
     public function test_new_user_registers_on_starter_plan(): void
     {
         $payload = $this->registerPayload();
@@ -133,14 +148,14 @@ class AuthRegistrationTest extends TestCase
             ->assertJsonStructure(['user', 'token'])
             ->assertJsonPath('user.plan.slug', 'starter')
             ->assertJsonPath('user.reveal_monthly_credits', 300)
-            ->assertJsonPath('user.ai_gen_monthly_credits', 100);
+            ->assertJsonPath('user.ai_gen_monthly_credits', 300);
 
         $starter = SubscriptionPlan::where('slug', 'starter')->first();
         $this->assertDatabaseHas('users', [
             'email' => $payload['email'],
             'subscription_plan_id' => $starter->id,
             'reveal_monthly_credits' => 300,
-            'ai_gen_monthly_credits' => 100,
+            'ai_gen_monthly_credits' => 300,
         ]);
 
         // Profile created deterministically.
@@ -272,7 +287,7 @@ class AuthRegistrationTest extends TestCase
                 'ai_gen_topup_credits',
                 'ai_gen_total',
             ])
-            ->assertJsonPath('ai_gen_monthly_credits', 100)
-            ->assertJsonPath('ai_gen_total', 100);
+            ->assertJsonPath('ai_gen_monthly_credits', 300)
+            ->assertJsonPath('ai_gen_total', 300);
     }
 }

@@ -102,6 +102,16 @@ class User extends Authenticatable
     /**
      * AI generation credit system transactions (ai_gen_monthly_credit, ai_gen_topup_credit, ai_gen_credit_deduction, ai_gen_credit_refund).
      */
+    /**
+     * True when this account is listed in ADMIN_EMAILS (no role column exists).
+     */
+    public function isAdmin(): bool
+    {
+        $admins = array_map('strtolower', (array) config('auth.admin_emails', []));
+
+        return in_array(strtolower((string) $this->email), $admins, true);
+    }
+
     public function aiGenCreditTransactions(): HasMany
     {
         return $this->hasMany(CreditTransaction::class, 'user_id')

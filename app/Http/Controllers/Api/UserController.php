@@ -87,6 +87,17 @@ class UserController extends Controller
         $planRecord = SubscriptionPlan::where('slug', $data['plan'])->firstOrFail();
 
         $user = $request->user();
+
+        // Plan changes come from the JVZoo IPN. Without a payment flag every
+        // plan applied instantly, i.e. any user could switch to Enterprise for
+        // free — only ADMIN_EMAILS may still use this endpoint.
+        if (! $user->isAdmin()) {
+            return response()->json([
+                'message' => 'Plan changes are handled at checkout.',
+                'code' => 'plan_change_not_allowed',
+            ], 403);
+        }
+
         $billing = $data['billing'] ?? 'monthly';
 
         $result = $this->subscriptions->subscribe($user, $planRecord, $billing);
