@@ -1,0 +1,100 @@
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Http\Controllers\Controller;
+use App\Services\Jvzoo\JvzooIpnProcessor;
+use App\Services\Jvzoo\JvzooVerifier;
+use App\Services\Payments\UnfulfilledPayments;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+
+/**
+ * JVZIPN v1 endpoint.
+ *
+ * Order: verify cverify -> persist the raw payload (unique event_key) -> 200
+ * only after it is persisted -> process. A bad signature is 403; a persist
+ * failure is 500 so JVZoo retries; a processing failure after persisting is
+ * dead-lettered + alerted and still answered 200 (the payload is stored for
+ * replay). Duplicates (same receipt+type+time) are 200 no-ops.
+ */
+class JvzooIpnController extends Controller
+{
+    public function __construct(
+        private JvzooVerifier $verifier,
+        private JvzooIpnProcessor $processor,
+        private UnfulfilledPayments $unfulfilled,
+    ) {
+    }
+
+    public function handle(Request $request): JsonResponse
+    {
+        $payload = $request->all();
+
+        if (! $this->verifier->verify($payload)) {
+            Log::warning('JVZoo IPN: invalid cverify', [
+                'ip' => $request->ip(),
+                'receipt' => $payload['ctransreceipt'] ?? null,
+                'type' => $payload['ctransaction'] ?? null,
+            ]);
+
+            return response()->json(['message' => 'Invalid signature'], 403);
+        }
+
+        $eventKey = hash('sha256', implode('|', [
+            (string) ($payload['ctransreceipt'] ?? ''),
+            (string) ($payload['ctransaction'] ?? ''),
+            (string) ($payload['ctranstime'] ?? ''),
+        ]));
+
+        try {
+            $inserted = DB::table('jvzoo_ipn_events')->insertOrIgnore([
+                'event_key' => $eventKey,
+                'receipt' => $payload['ctransreceipt'] ?? null,
+                'transaction_type' => $payload['ctransaction'] ?? null,
+                'product_id' => $payload['cproditem'] ?? null,
+                'status' => 'received',
+                'payload' => json_encode($payload),
+                'created_at' => now(),
+                'updated_at' => now(),
+            ]);
+        } catch (\Throwable $e) {
+            report($e);
+
+            return response()->json(['message' => 'Could not persist'], 500);
+        }
+
+        if ($inserted !== 1) {
+            return response()->json(['received' => true, 'duplicate' => true]);
+        }
+
+        try {
+            $status = $this->processor->process($payload, $eventKey);
+
+            DB::table('jvzoo_ipn_events')->where('event_key', $eventKey)->update([
+                'status' => $status,
+                'processed_at' => now(),
+                'updated_at' => now(),
+            ]);
+        } catch (\Throwable $e) {
+            report($e);
+
+            DB::table('jvzoo_ipn_events')->where('event_key', $eventKey)->update([
+                'status' => 'failed',
+                'error' => substr($e->getMessage(), 0, 1000),
+                'updated_at' => now(),
+            ]);
+
+            $this->unfulfilled->record('jvzoo', $eventKey, 'jvzoo_ipn', [
+                'event_type' => $payload['ctransaction'] ?? null,
+                'reference' => (string) ($payload['ctransreceipt'] ?? ''),
+                'metadata' => ['product_id' => $payload['cproditem'] ?? null, 'email' => $payload['ccustemail'] ?? null],
+                'reason' => 'processing_error',
+            ]);
+        }
+
+        return response()->json(['received' => true]);
+    }
+}

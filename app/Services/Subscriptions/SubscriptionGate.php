@@ -19,6 +19,12 @@ class SubscriptionGate
 {
     public function isExpired(User $user): bool
     {
+        // A refund / chargeback / insufficient-funds suspension is immediate and
+        // ignores expiry and grace days.
+        if ($user->suspended_at !== null) {
+            return true;
+        }
+
         $expiresAt = $user->subscription_expires_at;
 
         if ($expiresAt === null) {
@@ -30,9 +36,18 @@ class SubscriptionGate
 
     public function graceDaysFor(User $user): int
     {
+        $products = (array) config('jvzoo.products', []);
+
+        // Prefer the external product id recorded on the subscription: several
+        // products map to one plan (trial vs monthly) with different grace.
+        $productId = $user->subscription_product_id;
+        if ($productId !== null && isset($products[$productId])) {
+            return (int) ($products[$productId]['grace_days'] ?? 0);
+        }
+
         $planSlug = $user->plan?->slug;
 
-        foreach ((array) config('jvzoo.products', []) as $product) {
+        foreach ($products as $product) {
             if ($planSlug !== null && ($product['plan'] ?? null) === $planSlug) {
                 return (int) ($product['grace_days'] ?? 0);
             }

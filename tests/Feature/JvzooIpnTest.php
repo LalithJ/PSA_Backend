@@ -1,0 +1,384 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\SubscriptionPlan;
+use App\Models\User;
+use App\Services\Subscriptions\SubscriptionGate;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Schema;
+use Tests\TestCase;
+
+class JvzooIpnTest extends TestCase
+{
+    use RefreshDatabase {
+        refreshDatabase as protected baseRefresh;
+    }
+
+    private const SECRET = 'test_jvzipn_secret';
+
+    protected function refreshDatabase(): void
+    {
+        // no-op: schema created in setUp()
+    }
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        foreach ([
+            'payment_unfulfilled_events', 'jvzoo_ipn_events', 'password_reset_tokens',
+            'personal_access_tokens', 'user_profiles', 'users', 'subscription_plans',
+        ] as $t) {
+            Schema::dropIfExists($t);
+        }
+
+        Schema::create('subscription_plans', function ($t) {
+            $t->id();
+            $t->string('slug')->unique();
+            $t->string('name');
+            $t->integer('reveal_monthly_credits')->default(0);
+            $t->integer('monthly_search_limit')->default(0);
+            $t->integer('daily_search_limit')->default(0);
+            $t->integer('max_results_per_query')->default(30);
+            $t->integer('ai_gen_limit')->default(0);
+            $t->decimal('price', 8, 2)->default(0);
+            $t->boolean('is_active')->default(true);
+            $t->timestamps();
+        });
+
+        foreach ([
+            ['slug' => 'starter', 'name' => 'Starter', 'reveal_monthly_credits' => 300, 'monthly_search_limit' => 1000, 'ai_gen_limit' => 300],
+            ['slug' => 'pro', 'name' => 'Pro', 'reveal_monthly_credits' => 1000, 'monthly_search_limit' => 10000, 'ai_gen_limit' => 1000],
+            ['slug' => 'enterprise', 'name' => 'Enterprise', 'reveal_monthly_credits' => 5000, 'monthly_search_limit' => 50000, 'ai_gen_limit' => 1000],
+        ] as $p) {
+            SubscriptionPlan::create($p);
+        }
+
+        Schema::create('users', function ($t) {
+            $t->id();
+            $t->string('first_name')->nullable();
+            $t->string('last_name')->nullable();
+            $t->string('name')->nullable();
+            $t->string('email')->unique();
+            $t->string('password');
+            $t->foreignId('subscription_plan_id')->nullable();
+            $t->integer('reveal_monthly_credits')->default(0);
+            $t->integer('reveal_topup_credits')->default(0);
+            $t->integer('ai_gen_monthly_credits')->default(0);
+            $t->integer('ai_gen_topup_credits')->default(0);
+            $t->timestamp('subscription_expires_at')->nullable();
+            $t->timestamp('suspended_at')->nullable();
+            $t->string('subscription_source', 32)->nullable();
+            $t->string('subscription_product_id', 64)->nullable();
+            $t->decimal('subscription_price_paid', 10, 2)->nullable();
+            $t->string('subscription_currency', 3)->nullable()->default('USD');
+            $t->timestamps();
+        });
+
+        Schema::create('user_profiles', function ($t) {
+            $t->uuid('id')->primary();
+            $t->unsignedBigInteger('user_id');
+            $t->string('avatar_url')->nullable();
+            $t->text('bio')->nullable();
+            $t->string('phone')->nullable();
+            $t->string('location')->nullable();
+            $t->timestamp('last_login_at')->nullable();
+            $t->timestamps();
+        });
+
+        Schema::create('personal_access_tokens', function ($t) {
+            $t->id();
+            $t->morphs('tokenable');
+            $t->string('name');
+            $t->string('token', 64)->unique();
+            $t->text('abilities')->nullable();
+            $t->timestamp('last_used_at')->nullable();
+            $t->timestamp('expires_at')->nullable();
+            $t->timestamps();
+        });
+
+        Schema::create('password_reset_tokens', function ($t) {
+            $t->string('email')->primary();
+            $t->string('token');
+            $t->timestamp('created_at')->nullable();
+        });
+
+        Schema::create('jvzoo_ipn_events', function ($t) {
+            $t->id();
+            $t->string('event_key', 64)->unique();
+            $t->string('receipt', 128)->nullable();
+            $t->string('transaction_type', 32)->nullable();
+            $t->string('product_id', 64)->nullable();
+            $t->string('status', 16)->default('received');
+            $t->text('error')->nullable();
+            $t->json('payload');
+            $t->timestamp('processed_at')->nullable();
+            $t->timestamps();
+        });
+
+        Schema::create('payment_unfulfilled_events', function ($t) {
+            $t->id();
+            $t->string('provider', 32);
+            $t->string('event_id', 255);
+            $t->string('event_type', 64)->nullable();
+            $t->string('event_kind', 32);
+            $t->string('reference', 255)->nullable();
+            $t->json('metadata')->nullable();
+            $t->string('reason', 64);
+            $t->string('status', 16)->default('pending');
+            $t->timestamp('replayed_at')->nullable();
+            $t->timestamps();
+            $t->unique(['provider', 'event_id']);
+        });
+
+        config([
+            'jvzoo.ipn_secret' => self::SECRET,
+            'jvzoo.ops_email' => null,
+            'jvzoo.products' => [
+                '111' => ['plan' => 'starter', 'initial_days' => 7, 'renewal_days' => 30, 'grace_days' => 2],
+                '222' => ['plan' => 'pro', 'initial_days' => 0, 'renewal_days' => 30, 'grace_days' => 0],
+            ],
+        ]);
+    }
+
+    private function signed(array $fields): array
+    {
+        $keys = array_values(array_filter(array_keys($fields), fn ($k) => $k !== 'cverify'));
+        sort($keys);
+        $pop = '';
+        foreach ($keys as $k) {
+            $pop .= $fields[$k] . '|';
+        }
+        $pop .= self::SECRET;
+        $fields['cverify'] = strtoupper(substr(sha1($pop), 0, 8));
+
+        return $fields;
+    }
+
+    private function payload(array $overrides = []): array
+    {
+        return $this->signed(array_merge([
+            'ccustname' => 'Jane Buyer',
+            'ccustemail' => 'jane@example.com',
+            'cproditem' => '111',
+            'cprodtype' => 'RECURRING',
+            'ctransaction' => 'SALE',
+            'ctransamount' => '3.00',
+            'ctransreceipt' => 'RCPT-1',
+            'ctranstime' => '1700000000',
+            'ctransvendor' => 'vendor',
+            'cupsellreceipt' => '',
+            'cvendthru' => '',
+        ], $overrides));
+    }
+
+    private function postIpn(array $fields)
+    {
+        return $this->post('/api/jvzoo/ipn', $fields, ['Accept' => 'application/json']);
+    }
+
+    public function test_bad_signature_is_rejected_and_not_persisted(): void
+    {
+        $fields = $this->payload();
+        $fields['cverify'] = 'DEADBEEF';
+
+        $this->postIpn($fields)->assertStatus(403);
+
+        $this->assertDatabaseCount('jvzoo_ipn_events', 0);
+        $this->assertDatabaseCount('users', 0);
+    }
+
+    public function test_trial_sale_creates_the_account_with_a_seven_day_expiry(): void
+    {
+        $this->postIpn($this->payload())->assertOk();
+
+        $user = User::where('email', 'jane@example.com')->firstOrFail();
+        $this->assertSame('starter', $user->plan->slug);
+        $this->assertSame(300, $user->reveal_monthly_credits);
+        $this->assertSame(300, $user->ai_gen_monthly_credits);
+        $this->assertSame('jvzoo', $user->subscription_source);
+        $this->assertSame('111', $user->subscription_product_id);
+        $this->assertNull($user->suspended_at);
+        $this->assertTrue($user->subscription_expires_at->between(now()->addDays(7)->subMinute(), now()->addDays(7)->addMinute()));
+        $this->assertSame('Jane', $user->first_name);
+
+        // Set-password token issued + payload persisted.
+        $this->assertDatabaseHas('password_reset_tokens', ['email' => 'jane@example.com']);
+        $this->assertDatabaseHas('jvzoo_ipn_events', ['status' => 'processed']);
+    }
+
+    public function test_non_trial_sale_uses_the_renewal_period(): void
+    {
+        $this->postIpn($this->payload(['cproditem' => '222', 'ccustemail' => 'pro@example.com', 'ctransreceipt' => 'RCPT-2']))->assertOk();
+
+        $user = User::where('email', 'pro@example.com')->firstOrFail();
+        $this->assertSame('pro', $user->plan->slug);
+        $this->assertTrue($user->subscription_expires_at->between(now()->addDays(30)->subMinute(), now()->addDays(30)->addMinute()));
+    }
+
+    public function test_duplicate_ipn_is_acknowledged_without_reprocessing(): void
+    {
+        $fields = $this->payload();
+
+        $this->postIpn($fields)->assertOk();
+        $this->postIpn($fields)->assertOk()->assertJsonPath('duplicate', true);
+
+        $this->assertDatabaseCount('users', 1);
+        $this->assertDatabaseCount('jvzoo_ipn_events', 1);
+    }
+
+    public function test_unknown_product_is_recorded_alerted_and_acknowledged(): void
+    {
+        $this->postIpn($this->payload(['cproditem' => '999']))->assertOk();
+
+        $this->assertDatabaseHas('payment_unfulfilled_events', [
+            'provider' => 'jvzoo',
+            'reason' => 'unknown_product',
+            'status' => 'pending',
+        ]);
+        $this->assertDatabaseCount('users', 0);
+    }
+
+    public function test_bill_extends_expiry_and_resets_monthly_credits(): void
+    {
+        $this->postIpn($this->payload())->assertOk();
+
+        $user = User::where('email', 'jane@example.com')->firstOrFail();
+        $user->update(['reveal_monthly_credits' => 0, 'ai_gen_monthly_credits' => 0]);
+        $before = $user->subscription_expires_at->copy();
+
+        $this->postIpn($this->payload([
+            'ctransaction' => 'BILL',
+            'ctransreceipt' => 'RCPT-1',
+            'ctranstime' => '1700000100',
+        ]))->assertOk();
+
+        $user->refresh();
+        $this->assertSame(300, $user->reveal_monthly_credits);
+        $this->assertSame(300, $user->ai_gen_monthly_credits);
+        $this->assertTrue($user->subscription_expires_at->gt($before));
+        // The trial expiry (now+7d) is still in the future, so the rebill adds 30 days to it.
+        $this->assertTrue($user->subscription_expires_at->between(now()->addDays(37)->subMinute(), now()->addDays(37)->addMinute()));
+    }
+
+    public function test_refund_suspends_immediately_with_zero_grace(): void
+    {
+        $this->postIpn($this->payload())->assertOk();
+        $user = User::where('email', 'jane@example.com')->firstOrFail();
+
+        // Refund while the trial is still active (grace_days = 2 for product 111).
+        $this->postIpn($this->payload([
+            'ctransaction' => 'RFND',
+            'ctransreceipt' => 'RCPT-1',
+            'ctranstime' => '1700000200',
+        ]))->assertOk();
+
+        $user->refresh();
+        $this->assertNotNull($user->suspended_at);
+
+        $gate = app(SubscriptionGate::class);
+        $this->assertTrue($gate->isExpired($user), 'A refund must block access immediately, ignoring grace days.');
+
+        // A later SALE (reversed refund) clears the suspension.
+        $this->postIpn($this->payload([
+            'ctransaction' => 'SALE',
+            'ctransreceipt' => 'RCPT-1',
+            'ctranstime' => '1700000300',
+        ]))->assertOk();
+
+        $user->refresh();
+        $this->assertNull($user->suspended_at);
+        $this->assertFalse($gate->isExpired($user));
+    }
+
+    public function test_cancel_rebill_keeps_access_until_expiry(): void
+    {
+        $this->postIpn($this->payload())->assertOk();
+        $user = User::where('email', 'jane@example.com')->firstOrFail();
+        $expiry = $user->subscription_expires_at->copy();
+
+        $this->postIpn($this->payload([
+            'ctransaction' => 'CANCEL-REBILL',
+            'ctransreceipt' => 'RCPT-1',
+            'ctranstime' => '1700000400',
+        ]))->assertOk();
+
+        $user->refresh();
+        $this->assertNull($user->suspended_at);
+        $this->assertTrue($expiry->equalTo($user->subscription_expires_at));
+        $this->assertFalse(app(SubscriptionGate::class)->isExpired($user));
+    }
+
+    public function test_refund_of_an_old_product_does_not_suspend_the_current_plan(): void
+    {
+        $this->postIpn($this->payload())->assertOk();
+        // Upgrade to Pro (product 222), then the Starter product is refunded.
+        $this->postIpn($this->payload([
+            'ctransaction' => 'SALE',
+            'cproditem' => '222',
+            'ctransreceipt' => 'RCPT-3',
+            'ctranstime' => '1700000500',
+        ]))->assertOk();
+
+        $this->postIpn($this->payload([
+            'ctransaction' => 'RFND',
+            'ctransreceipt' => 'RCPT-1',
+            'ctranstime' => '1700000600',
+        ]))->assertOk();
+
+        $user = User::where('email', 'jane@example.com')->firstOrFail();
+        $this->assertSame('pro', $user->plan->slug);
+        $this->assertNull($user->suspended_at, 'A refund of the old Starter product must not suspend the Pro plan.');
+    }
+
+    public function test_returning_buyer_is_matched_by_the_cvendthru_user_id(): void
+    {
+        $user = User::create([
+            'first_name' => 'Returning',
+            'last_name' => 'Buyer',
+            'email' => 'different@example.com',
+            'password' => Hash::make('secret'),
+            'subscription_plan_id' => SubscriptionPlan::where('slug', 'starter')->value('id'),
+        ]);
+
+        $this->postIpn($this->payload([
+            'cvendthru' => (string) $user->id,
+            'ccustemail' => 'other-address@example.com',
+            'ctransaction' => 'SALE',
+            'ctransreceipt' => 'RCPT-9',
+            'ctranstime' => '1700000700',
+        ]))->assertOk();
+
+        $this->assertSame(1, User::count());
+        $user->refresh();
+        $this->assertNotNull($user->subscription_expires_at);
+        $this->assertSame('jvzoo', $user->subscription_source);
+    }
+
+    public function test_set_password_endpoint_accepts_a_broker_token(): void
+    {
+        $this->postIpn($this->payload())->assertOk();
+        $user = User::where('email', 'jane@example.com')->firstOrFail();
+
+        $token = \Illuminate\Support\Facades\Password::broker()->createToken($user);
+
+        $this->postJson('/api/set-password', [
+            'email' => 'jane@example.com',
+            'token' => $token,
+            'password' => 'NewStrongPass123!',
+            'password_confirmation' => 'NewStrongPass123!',
+        ])->assertOk();
+
+        $this->assertTrue(Hash::check('NewStrongPass123!', $user->fresh()->password));
+
+        $this->postJson('/api/set-password', [
+            'email' => 'jane@example.com',
+            'token' => 'wrong-token',
+            'password' => 'AnotherPass123!',
+            'password_confirmation' => 'AnotherPass123!',
+        ])->assertStatus(422)->assertJsonPath('code', 'invalid_set_password_token');
+    }
+}

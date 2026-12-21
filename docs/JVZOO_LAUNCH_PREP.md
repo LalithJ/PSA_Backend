@@ -85,6 +85,59 @@ SELECT p.`slug`, COUNT(*) AS users
 6. **JVZoo purchase buttons** — link the plan CTA to the JVZoo product URLs (config-driven, like
    the sale site's `buyUrls`).
 
+## 4b. Route-by-route spend table (expiry gate)
+
+Gated = `subscription.active` middleware (403 `subscription_expired` when expired or `suspended_at` set).
+
+| Route | Spends | Status |
+| --- | --- | --- |
+| `POST /api/people/search` | creates/reuses a search job → provider `start()` (Python) | **gated** |
+| `POST /api/people/{id}/reveal` | reveal credit; empty value → `EmailScraperJob` start (scraper) | **gated** |
+| `POST /api/people/{id}/generate-message` | AI-gen credit → DeepSeek call | **gated** |
+| `POST /api/exports` | server CPU / disk (PII export) | **gated** |
+| `GET /api/exports/{id}/download` | PII download | **gated** |
+| `POST /api/topup/purchase` | money (Stripe Checkout) | **gated** |
+| `GET /api/search-jobs/{uuid}` | provider `status()` via `finalizeIfReady` | deliberately open — the job's provider work was authorised at creation; the 1/min reconciler makes the same call; blocking would strand in-flight jobs and the SPA poll loop |
+| `GET /api/emailscraper/jobs/{uuid}/progress` | none (DB read of the scraper job) | deliberately open |
+| `GET /api/search-jobs`, `GET /api/exports`, `GET /api/people/{id}`, `/my-contacts`, `/search/history`, `/generated-messages*`, `/message-context`, `/analytics` | none (DB reads) | deliberately open |
+| `POST /api/logout`, `GET /api/user/profile`, `PUT /api/user/profile`, `GET /api/user/credits`, `GET /api/plans`, `GET /api/topup-packages` | none | deliberately open (reactivate screen) |
+| `PUT /api/user/subscription` | plan change | admin-only (403 `plan_change_not_allowed` for non-admins) |
+| `POST /api/login`, `/register`, `/set-password`, `/stripe/webhook`, `/jvzoo/ipn` | auth / payment callbacks | public |
+
+## 4c. API error codes the SPA should handle
+
+| HTTP | `code` | When |
+| --- | --- | --- |
+| 403 | `subscription_expired` | expiry gate (`expired_at` included) or `suspended_at` (refund/chargeback) |
+| 403 | `registration_closed` | `POST /api/register` when the flag is off |
+| 403 | `plan_change_not_allowed` | `PUT /api/user/subscription` for non-admins |
+| 403 | `insufficient reveal credits` / `system: reveal` | reveal wallet empty |
+| 403 | `insufficient AI generation credits` / `system: ai_gen` | AI wallet empty |
+| 422 | `invalid_set_password_token` | `POST /api/set-password` bad/expired token |
+| 422 | standard validation errors | — |
+| 429 | — (`Retry-After` header) | throttled |
+
+## 4d. JVZoo IPN handler + migrations added (2026-12-21)
+
+- `POST /api/jvzoo/ipn` (public, throttle 120/min): `cverify` v1 verification (constant-time) → 403 on bad
+  signature; raw payload persisted in `jvzoo_ipn_events` (unique `event_key` = sha256 of
+  `ctransreceipt|ctransaction|ctranstime`) → 200 only after persist, 500 on persist failure; duplicate →
+  200 `duplicate:true`; processing failure after persist → dead-letter + alert + 200.
+- `JvzooIpnProcessor`: SALE creates/upgrades the account (trial = `initial_days`, else `renewal_days`),
+  always sets an expiry, clears `suspended_at`; BILL extends expiry by `renewal_days` + resets monthly
+  credits; CANCEL-REBILL/UNCANCEL-REBILL keep access; RFND/CGBK/INSF set `suspended_at` (no grace) only
+  when the product is the user's current one; unknown product/plan → dead-letter + alert + 200.
+  Buyer match: `cvendthru` user id first, then e-mail. `ctransamount` stored as received.
+- New columns on `users`: `suspended_at`, `subscription_source`, `subscription_product_id`,
+  `subscription_price_paid`, `subscription_currency` (migration `2026_12_21_000005`).
+- New tables: `payment_unfulfilled_events` (`000006`), `jvzoo_ipn_events` (`000007`).
+- `POST /api/set-password` (public, throttle 10/min): Laravel password-broker token (60 min) → sets the
+  password; new buyers get the link by e-mail (mail failure → `Log::error`, never fails the IPN).
+- `php artisan payments:unfulfilled` lists dead-letters; `--replay=jvzoo:<event_key>` is dry-run unless
+  `--confirm` (row locked, pending → replayed in the same transaction). Stripe replay arrives with F6.
+- The expiry gate also blocks when `suspended_at` is set, regardless of expiry or grace days; grace days
+  are resolved from `subscription_product_id` (fallback: plan, then `default_grace_days`).
+
 ## 5. Secret handling
 
 `JVZOO_IPN_SECRET` lives in the local `.env` only (gitignored); `.env.example` carries an empty

@@ -24,6 +24,11 @@ class User extends Authenticatable
         'ai_gen_topup_credits',
         'subscription_plan_id',
         'subscription_expires_at',
+        'suspended_at',
+        'subscription_source',
+        'subscription_product_id',
+        'subscription_price_paid',
+        'subscription_currency',
         'last_credit_reset_at',
         'ai_gen_last_reset_at',
     ];
@@ -37,6 +42,8 @@ class User extends Authenticatable
         'email_verified_at' => 'datetime',
         'password' => 'hashed',
         'subscription_expires_at' => 'datetime',
+        'suspended_at' => 'datetime',
+        'subscription_price_paid' => 'decimal:2',
         'last_credit_reset_at' => 'datetime',
         'ai_gen_last_reset_at' => 'datetime',
     ];

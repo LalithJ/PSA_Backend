@@ -76,6 +76,35 @@ class AuthController extends Controller
         ], 201);
     }
 
+    /**
+     * Set the password from the e-mailed link (new JVZoo buyers). Uses the
+     * standard password broker token (password_reset_tokens table).
+     */
+    public function setPassword(Request $request): JsonResponse
+    {
+        $data = $request->validate([
+            'email' => 'required|email',
+            'token' => 'required|string',
+            'password' => 'required|string|min:8|confirmed',
+        ]);
+
+        $status = \Illuminate\Support\Facades\Password::broker()->reset(
+            $data,
+            function ($user, $password) {
+                $user->forceFill(['password' => \Illuminate\Support\Facades\Hash::make($password)])->save();
+            }
+        );
+
+        if ($status === \Illuminate\Support\Facades\Password::PASSWORD_RESET) {
+            return response()->json(['message' => 'Password has been set. You can sign in.']);
+        }
+
+        return response()->json([
+            'message' => 'This password link is invalid or has expired.',
+            'code' => 'invalid_set_password_token',
+        ], 422);
+    }
+
     public function login(Request $request): JsonResponse
     {
         $request->validate([

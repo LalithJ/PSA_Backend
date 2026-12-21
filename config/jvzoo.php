@@ -45,4 +45,7 @@ return [
     // Grace days used when the user's plan has no product mapping.
     'default_grace_days' => (int) env('JVZOO_GRACE_DAYS', 0),
 
+    // Frontend page the set-password e-mail links to (SPA adds the query string).
+    'set_password_url' => env('SET_PASSWORD_URL', rtrim((string) env('FRONTEND_URL', ''), '/') . '/set-password'),
+
 ];
