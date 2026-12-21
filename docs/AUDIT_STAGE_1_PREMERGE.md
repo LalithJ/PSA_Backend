@@ -136,6 +136,18 @@ deploy, but they add a second, unauthenticated-by-cookie access path to PII and 
 route to audit; the Bearer flow keeps a single authenticated contract. Left as a fallback if
 the SPA cannot be deployed with the backend.
 
+SPA build status (2026-12-21): `npm run build` is `tsc -b && vite build` and **fails** on 4
+pre-existing `TS2367` errors in `src/components/Search.tsx` (narrowing of
+`'pending' | 'running'` against `'completed'`/`'failed'`) — unrelated to this change and left
+untouched. `vite build` on its own **succeeds** (17.7 s) and was run: `dist/` now holds
+`assets/index-DS6A7YtZ.js` + `assets/index-hKlUQlVT.css` (the new bundle contains the
+Bearer+Blob download code). The previous `dist/` is backed up at
+`M:\Projects\React\_backups\people-search-vite-2026-12-21\dist_pre_2026-12-21`, together
+with copies of `ExportManager.tsx` and `ExportManager.test.tsx` (that directory has no git
+history, so these copies are the only backup until version control is added). Deploying the
+SPA therefore means uploading the new `dist/` — not running `npm run build` until the
+`TS2367` errors are fixed.
+
 ## 4. C1 — stale webhook claim (operational runbook)
 
 `StripeWebhookController::claimEvent()` inserts `event_id` with `insertOrIgnore(...) === 1`;
@@ -192,6 +204,11 @@ enabling automatic recovery.
    `STRIPE_SUCCESS_URL*`/`STRIPE_CANCEL_URL*` (or the `_ABSOLUTE` variants). Then
    `php artisan config:cache` (and `route:cache`/`view:cache` if the deploy uses them).
    A stale cached config is the usual cause of "the env var is set but the app ignores it".
+   `CORS_ALLOWED_ORIGINS` is split on commas, each entry trimmed, empty entries dropped
+   (`config/cors.php`), so `a, ,b` is fine — but entries are **not** normalised: write each
+   origin **without a trailing slash** (`https://app.example.com`, not
+   `https://app.example.com/`). Browsers send `Origin` without a trailing slash, so a
+   trailing-slash entry silently fails to match and the SPA gets a CORS error.
 3. **Filesystem + scheduler**: confirm `storage/app/private/exports/` exists and is writable
    by the web user, and that the scheduler/cron runs `php artisan schedule:run` every minute
    with `exports:prune` registered (`php artisan schedule:list`).
@@ -223,4 +240,6 @@ enabling automatic recovery.
   `955e7815`) and no package version changes. `maatwebsite/excel` remains `3.1.69`
   (satisfies `^3.1`); `composer validate` reports `./composer.json is valid`.
 - Deferred (unchanged from Stage 1): M3 (`User::$appends` per-serialization COUNT(*)),
-  C1 lease recovery (§4), `repomix-output.xml` deletion left unstaged in the working tree.
+  C1 lease recovery (§4), `repomix-output.xml` deletion left unstaged in the working tree,
+  and the 4 pre-existing `TS2367` errors in `people-search-vite/src/components/Search.tsx`
+  (they block `npm run build`, not `vite build`).
