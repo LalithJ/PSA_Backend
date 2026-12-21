@@ -89,7 +89,35 @@ Laravel ↔ Python provider flow is untouched: no change to `PythonProviderServi
 `SearchJobRunner` provider calls, or the provider contract. N6 changes only the
 `subscribe()` call / response message.
 
-## 4. Deferred
+## 4. Review follow-ups (F1–F8)
+
+Independent bug-hunt review at `fda56c7`. Verdicts and actions:
+
+| # | Verdict | Action |
+| --- | --- | --- |
+| F1 | **Confirmed (High)** — `preg_split('/…/u', …)` returns `false` on invalid UTF-8 → `foreach` over `false` → 500 on `/api/people/search` (reproduced: `POST name="\xFF\xFE"` → 500 at `PeopleController.php:156`). | **Fixed**: dropped the `/u` modifier in both `preg_split()` calls (ASCII whitespace/`,;` splitting needs no Unicode mode). Regression test `SearchLimitFeatureTest::test_invalid_utf8_search_input_does_not_500` (fails before the fix with 500). |
+| F2 | **Confirmed (Low, regression from N1)** — `'0'` phone was `empty()` before and went to discovery; the new gate charged a credit. | **Fixed**: `'0'` added to the phone sentinel list in `hasContactValue()`. Email `'0'` was already empty (`array_filter` drops `'0'`). Tests: data-provider `'0'` email case + `test_zero_phone_placeholder_enters_discovery_without_charging`. |
+| F3 | **Confirmed (Low)** — `TopupController::purchase()` caught only `RuntimeException`; the new `InvalidArgumentException` (unknown wallet) escaped → 500 instead of 422. | **Fixed**: explicit `catch (\InvalidArgumentException)` → `report()` + 422 `'This top-up package is not available.'`. Test: `TopUpFeatureTest::test_purchase_unknown_wallet_package_returns_422_not_500` (failed with 500 before). Webhook path unchanged (it catches `Throwable` → releases claim → 500 → Stripe retries, as intended). |
+| F4 | **Confirmed design risk** — 60/min per-user bucket shared with the ~20/min SPA poll: 3+ tabs saturate it. | **Not changed** (limit is the agreed M-B spec) — see §5 for options. |
+| F5 | **Confirmed (Low, latent)** — `referenceAndAttempt()` polled the oldest attempt while controllers used the newest. | **Fixed**: `attempts()->reorder('sequence','desc')->first()` in `referenceAndAttempt()` and `finalizeFailure()`. Note: `orderByDesc('sequence')` alone is NOT enough because the relation already applies `orderBy('sequence')` ASC. Test: `test_runner_uses_the_latest_attempt_by_sequence`. |
+| F6 | **Confirmed design risk (deliberate)** — paid webhook with a missing package/plan row: 200 + `Log::warning`, no Stripe retry. | Deferred (ops-visible dead-letter / `report()` — next time this area is touched). |
+| F7 | **Confirmed (Nitpick)** — `GET /api/exports` was unbounded while N13 lists got `limit(500)`. | **Fixed**: `limit(500)` + `test_index_is_capped_at_500_rows`. |
+| F8 | **Deployment note** — if prod sets `STRIPE_SUCCESS_URL_ABSOLUTE` and relied on it for subscriptions, subscription checkout now uses the `*_SUBSCRIPTION` keys (or `FRONTEND_URL` + `/plans`). | Documented; set `STRIPE_SUCCESS_URL_ABSOLUTE_SUBSCRIPTION` / `STRIPE_CANCEL_URL_ABSOLUTE_SUBSCRIPTION` in prod if needed. |
+
+Reviewer note that did **not** hold: `SearchJobService::normalizeSearchFilter()` has no `/u`
+modifier (`preg_replace('/\s+/', ' ', trim($value))`, line 192) — no change needed there.
+
+Test-schema drift (hand-built `users` tables without the plans FK) left as-is; N2 is covered by
+`SubscriptionPlanDeleteGuardTest`.
+
+## 5. Open decisions after review
+
+- **F4 rate limit**: keep 60/min (spec) vs raise to 120–180/min vs give `/api/search-jobs/*` its
+own wider limiter. Needs an owner decision — the SPA polls every ~3 s per tab (~20/min), so 3
+tabs saturate the shared bucket and unrelated calls start returning 429.
+- **F6**: route missing-package/plan webhooks through `report()` or a dead-letter table.
+
+## 6. Deferred
 
 - M3 (`User::$appends` runs 2 `COUNT(*)` per serialization).
 - C1 webhook-claim lease/expiry (see `AUDIT_STAGE_1_PREMERGE.md` §4).

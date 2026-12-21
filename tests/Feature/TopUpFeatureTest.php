@@ -226,6 +226,25 @@ class TopUpFeatureTest extends TestCase
         $this->assertDatabaseCount('credit_transactions', 0);
     }
 
+    /**
+     * F3: an unknown-wallet package is a server-side data error; the HTTP
+     * endpoint must answer 422, not 500 (InvalidArgumentException escaped the
+     * RuntimeException catch).
+     */
+    public function test_purchase_unknown_wallet_package_returns_422_not_500(): void
+    {
+        $user = $this->makeUser();
+        $package = $this->makePackage('ai', 50);
+
+        $this->postJson('/api/topup/purchase', ['package_id' => $package->id], $this->authHeaders($user))
+            ->assertStatus(422);
+
+        $user->refresh();
+        $this->assertSame(0, $user->reveal_topup_credits);
+        $this->assertSame(0, $user->ai_gen_topup_credits);
+        $this->assertDatabaseCount('credit_transactions', 0);
+    }
+
     public function test_purchase_inactive_package_returns_422(): void
     {
         $user = $this->makeUser();

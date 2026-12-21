@@ -150,7 +150,10 @@ class PeopleController extends Controller
         // Filters
         if (!empty($validated['name'])) {
             // 1. Split the name into parts (e.g., ["Wasim", "Jabbar"])
-            $nameParts = preg_split('/\s+/u', trim($validated['name']), -1, PREG_SPLIT_NO_EMPTY);
+            // No /u modifier: it makes preg_split() return false on invalid UTF-8
+            // input, which then crashed the foreach below (F1). Splitting on
+            // ASCII whitespace does not need Unicode mode.
+            $nameParts = preg_split('/\s+/', trim($validated['name']), -1, PREG_SPLIT_NO_EMPTY);
 
             $query->where(function ($q) use ($nameParts) {
                 foreach ($nameParts as $part) {
@@ -169,7 +172,7 @@ class PeopleController extends Controller
         }
 
         if (!empty($validated['title'])) {
-            $titleTerms = preg_split('/[\s,;]+/u', trim($validated['title']), -1, PREG_SPLIT_NO_EMPTY);
+            $titleTerms = preg_split('/[\s,;]+/', trim($validated['title']), -1, PREG_SPLIT_NO_EMPTY);
 
             foreach ($titleTerms as $titleTerm) {
                 $titleTerm = trim($titleTerm, " \t\n\r\0\x0B,;");

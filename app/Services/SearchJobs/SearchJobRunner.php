@@ -94,7 +94,9 @@ class SearchJobRunner
      */
     protected function referenceAndAttempt(SearchJob $job): array
     {
-        $attempt = $job->attempts()->first();
+        // attempts() is ordered by sequence ASC; poll the NEWEST attempt (F5).
+        // reorder() drops the relation's default ASC ordering.
+        $attempt = $job->attempts()->reorder('sequence', 'desc')->first();
         return [$attempt?->provider_reference, $attempt];
     }
 
@@ -267,7 +269,7 @@ class SearchJobRunner
             $this->finish($locked, SearchJob::STATUS_FAILED, $message);
 
             $locked->attempts()
-                ->orderByDesc('id')
+                ->reorder('sequence', 'desc')
                 ->first()
                 ?->update([
                     'status' => 'failed',

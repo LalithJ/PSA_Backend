@@ -345,6 +345,37 @@ class SearchJobRealtimePollTest extends TestCase
             ->assertJsonPath('providerReference', 'ref-second');
     }
 
+    /**
+     * F5: the runner must poll the LATEST attempt (highest sequence), not the
+     * oldest one (attempts() is ordered ASC). Today there is always one attempt,
+     * so this pins the contract before provider chaining is enabled.
+     */
+    public function test_runner_uses_the_latest_attempt_by_sequence(): void
+    {
+        $user = $this->user();
+        $job = $this->makeJob($user, SearchJob::STATUS_RUNNING, 40);
+
+        $second = new SearchProviderAttempt();
+        $second->search_job_uuid = $job->uuid;
+        $second->provider = 'prospeo';
+        $second->sequence = 2;
+        $second->status = 'running';
+        $second->idempotency_key = (string) Str::uuid();
+        $second->provider_reference = 'ref-second';
+        $second->save();
+
+        $provider = \Mockery::mock(SearchProviderContract::class);
+        $provider->shouldReceive('status')->once()
+            ->with('ref-second')
+            ->andReturn(['state' => 'pending', 'progress' => 45]);
+
+        $calls = 0;
+        $out = (new SearchJobRunner($provider, $this->fakeImporter($calls)))->runJob($job->uuid);
+
+        $this->assertSame(SearchJob::STATUS_RUNNING, $out['status'] ?? null);
+        $this->assertSame(45, SearchJob::query()->where('uuid', $job->uuid)->value('progress'));
+    }
+
     public function test_completed_job_finalizes_once_and_releases_fingerprint(): void
     {
         $user = $this->user();

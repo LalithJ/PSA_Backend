@@ -31,6 +31,7 @@ class ExportController extends Controller
     {
         $exports = ExportRequest::where('user_id', $request->user()->id)
             ->orderByDesc('created_at')
+            ->limit(500)
             ->get()
             ->map(fn (ExportRequest $export) => [
                 'id' => $export->id,

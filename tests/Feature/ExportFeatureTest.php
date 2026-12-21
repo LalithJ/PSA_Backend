@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use App\Models\ExportRequest;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
@@ -240,6 +241,36 @@ class ExportFeatureTest extends TestCase
             ->assertJsonCount(1, 'exports')
             ->assertJsonPath('exports.0.id', $mine->id)
             ->assertJsonPath('exports.0.downloadUrl', $mine->download_url);
+    }
+
+    /**
+     * F7: the exports list must be bounded like the other N13 lists.
+     */
+    public function test_index_is_capped_at_500_rows(): void
+    {
+        $owner = $this->makeUser();
+        $now = now();
+
+        $rows = [];
+        for ($i = 0; $i < 501; $i++) {
+            $rows[] = [
+                'id' => (string) Str::uuid(),
+                'user_id' => $owner->id,
+                'format' => 'csv',
+                'status' => 'completed',
+                'created_at' => $now,
+                'updated_at' => $now,
+            ];
+        }
+
+        foreach (array_chunk($rows, 200) as $chunk) {
+            DB::table('export_requests')->insert($chunk);
+        }
+
+        $this->actingAs($owner, 'sanctum')
+            ->getJson('/api/exports')
+            ->assertOk()
+            ->assertJsonCount(500, 'exports');
     }
 
     public function test_export_requires_data_and_valid_format(): void

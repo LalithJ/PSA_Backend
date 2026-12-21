@@ -171,7 +171,23 @@ class ContactRevealEmptyValueTest extends TestCase
             'json null literal' => ['null'],
             'whitespace only' => ['   '],
             'empty string' => [''],
+            // F2: PHP's empty('0') is true, so the pre-N1 code sent this to
+            // discovery; the new gate must keep that behaviour.
+            'zero placeholder' => ['0'],
         ];
+    }
+
+    public function test_zero_phone_placeholder_enters_discovery_without_charging(): void
+    {
+        $user = $this->makeUser(5);
+        $person = $this->makePerson(null, '0');
+
+        $this->postJson("/api/people/{$person->id}/reveal", ['type' => 'phone'], $this->authHeaders($user))
+            ->assertStatus(202);
+
+        $user->refresh();
+        $this->assertSame(5, $user->reveal_monthly_credits);
+        $this->assertSame(0, RevealedContact::count());
     }
 
     public function test_whitespace_phone_enters_discovery_without_charging(): void

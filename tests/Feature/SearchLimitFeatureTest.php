@@ -307,6 +307,28 @@ class SearchLimitFeatureTest extends TestCase
     }
 
     /**
+     * F1: invalid UTF-8 bytes in name/title must not crash the endpoint.
+     * preg_split('/.../u', ...) returns false on invalid UTF-8, and foreach
+     * over false raised an ErrorException -> 500.
+     */
+    public function test_invalid_utf8_search_input_does_not_500(): void
+    {
+        $user = $this->userOn('starter');
+        $this->seedPeople(2);
+
+        $headers = $this->authHeaders($user);
+
+        // Form-encoded (raw bytes) - the JSON body path would refuse to encode.
+        $this->withHeaders($headers)
+            ->post('/api/people/search', ['name' => "\xFF\xFE", 'allowAdvanceSearch' => false])
+            ->assertOk();
+
+        $this->withHeaders($headers)
+            ->post('/api/people/search', ['title' => "\xFF\xFE", 'company' => 'Acme', 'allowAdvanceSearch' => false])
+            ->assertOk();
+    }
+
+    /**
      * N5: LIKE wildcards in user input must be escaped. Before the fix a
      * search for '%' matched every person locally.
      */

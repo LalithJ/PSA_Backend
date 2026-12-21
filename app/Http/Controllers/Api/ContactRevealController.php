@@ -71,7 +71,9 @@ use Illuminate\Support\Str;
 
          $value = trim((string) $person->{$type});
 
-         return $value !== '' && !in_array($value, ['[]', '""', 'null'], true);
+         // '0' is a placeholder (PHP's empty('0') was true in the old gate), so
+         // it must stay a discovery trigger, not a charged reveal (F2).
+         return $value !== '' && !in_array($value, ['0', '[]', '""', 'null'], true);
      }
 
      private function processReveal($userId, $person, $type, $cost, $value)
