@@ -98,7 +98,7 @@ Independent bug-hunt review at `fda56c7`. Verdicts and actions:
 | F1 | **Confirmed (High)** — `preg_split('/…/u', …)` returns `false` on invalid UTF-8 → `foreach` over `false` → 500 on `/api/people/search` (reproduced: `POST name="\xFF\xFE"` → 500 at `PeopleController.php:156`). | **Fixed**: dropped the `/u` modifier in both `preg_split()` calls (ASCII whitespace/`,;` splitting needs no Unicode mode). Regression test `SearchLimitFeatureTest::test_invalid_utf8_search_input_does_not_500` (fails before the fix with 500). |
 | F2 | **Confirmed (Low, regression from N1)** — `'0'` phone was `empty()` before and went to discovery; the new gate charged a credit. | **Fixed**: `'0'` added to the phone sentinel list in `hasContactValue()`. Email `'0'` was already empty (`array_filter` drops `'0'`). Tests: data-provider `'0'` email case + `test_zero_phone_placeholder_enters_discovery_without_charging`. |
 | F3 | **Confirmed (Low)** — `TopupController::purchase()` caught only `RuntimeException`; the new `InvalidArgumentException` (unknown wallet) escaped → 500 instead of 422. | **Fixed**: explicit `catch (\InvalidArgumentException)` → `report()` + 422 `'This top-up package is not available.'`. Test: `TopUpFeatureTest::test_purchase_unknown_wallet_package_returns_422_not_500` (failed with 500 before). Webhook path unchanged (it catches `Throwable` → releases claim → 500 → Stripe retries, as intended). |
-| F4 | **Confirmed design risk** — 60/min per-user bucket shared with the ~20/min SPA poll: 3+ tabs saturate it. | **Not changed** (limit is the agreed M-B spec) — see §5 for options. |
+| F4 | **Confirmed design risk** — 60/min per-user bucket shared with the ~20/min SPA poll: 3+ tabs saturate it. | **Fixed (F4a)**: `api` stays 60/min; poll paths (`api/search-jobs/*`, `api/emailscraper/jobs/*`) return `Limit::none()` from the `api` limiter and use the `poll` limiter at 150/min per user (keyed by user id). Tests: bucket separation, per-user isolation. **F4b (shared 3s provider-status cache) skipped** — with a 3s poll and 3s TTL it saves little for one tab and adds up to 3s completion latency; revisit after the campaign. NOTE: F4a does not reduce provider load. |
 | F5 | **Confirmed (Low, latent)** — `referenceAndAttempt()` polled the oldest attempt while controllers used the newest. | **Fixed**: `attempts()->reorder('sequence','desc')->first()` in `referenceAndAttempt()` and `finalizeFailure()`. Note: `orderByDesc('sequence')` alone is NOT enough because the relation already applies `orderBy('sequence')` ASC. Test: `test_runner_uses_the_latest_attempt_by_sequence`. |
 | F6 | **Confirmed design risk (deliberate)** — paid webhook with a missing package/plan row: 200 + `Log::warning`, no Stripe retry. | Deferred (ops-visible dead-letter / `report()` — next time this area is touched). |
 | F7 | **Confirmed (Nitpick)** — `GET /api/exports` was unbounded while N13 lists got `limit(500)`. | **Fixed**: `limit(500)` + `test_index_is_capped_at_500_rows`. |
@@ -112,10 +112,15 @@ Test-schema drift (hand-built `users` tables without the plans FK) left as-is; N
 
 ## 5. Open decisions after review
 
-- **F4 rate limit**: keep 60/min (spec) vs raise to 120–180/min vs give `/api/search-jobs/*` its
-own wider limiter. Needs an owner decision — the SPA polls every ~3 s per tab (~20/min), so 3
-tabs saturate the shared bucket and unrelated calls start returning 429.
-- **F6**: route missing-package/plan webhooks through `report()` or a dead-letter table.
+- **F4 rate limit**: decided — F4a shipped (split buckets, 150/min poll). F4b (provider-status
+  cache) deferred until after the campaign; a provider load test (psascraper `status()` p95,
+  concurrency ceiling, Laravel p95, MySQL/Python bottleneck) should come first.
+- **F6**: approved in principle — `stripe_unfulfilled_events` + `stripe:unfulfilled` list/replay,
+  200 only after the dead-letter row commits (else release the claim + 500), alert mail after
+  commit in try/catch, replay idempotent via ledger check + `lockForUpdate()`, dry-run unless
+  `--confirm`. Waiting on owner: alert address, prod mailer confirmation, campaign date, Stripe
+  test keys.
+- SPA 5s poll + `Retry-After` backoff: deferred until after the campaign (needs an SPA deploy).
 
 ## 6. Deferred
 

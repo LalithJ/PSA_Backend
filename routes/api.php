@@ -72,7 +72,8 @@ Route::middleware(['auth:sanctum', 'throttle:api'])->group(function () {
 
     // Search jobs (top-level people-miss contract; React polls ONLY this)
     Route::get('/search-jobs', [SearchJobController::class, 'index']);
-    Route::get('/search-jobs/{searchJobUuid}', [SearchJobController::class, 'show']);
+    // F4a: the poll uses the `poll` limiter (150/min per user), not the 60/min `api` bucket.
+    Route::get('/search-jobs/{searchJobUuid}', [SearchJobController::class, 'show'])->middleware('throttle:poll');
 
     // Lead search (RETIRED at L5: dead legacy, returns leads + creates scraper_jobs
     // directly; violates "leads never user-visible". Route removed; file kept for
@@ -92,7 +93,7 @@ Route::middleware(['auth:sanctum', 'throttle:api'])->group(function () {
       // NOTE: this is the SEPARATE email/phone-REVEAL domain (EmailScraperJob), NOT the Search-Jobs
       // people-search scraper. Renamed from /scraper/jobs/... to /emailscraper/jobs/... (2026-09-19)
       // to stop it being confused with the Search-Jobs scrape_jobs endpoints.
-      Route::get('/emailscraper/jobs/{jobUuid}/progress', [EmailScraperJobController::class, 'checkProgress']);
+      Route::get('/emailscraper/jobs/{jobUuid}/progress', [EmailScraperJobController::class, 'checkProgress'])->middleware('throttle:poll');
 
     // AI message composer (agent.md)
     Route::get('/generated-messages', [MessageController::class, 'index']);
