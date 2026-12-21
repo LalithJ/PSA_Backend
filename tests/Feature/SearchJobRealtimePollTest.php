@@ -278,6 +278,13 @@ class SearchJobRealtimePollTest extends TestCase
         $this->assertSame(SearchJob::STATUS_FAILED, $fresh->status);
         $this->assertNull($fresh->active_fingerprint);
         $this->assertNotNull($fresh->completed_at);
+
+        // The provider attempt must not stay 'running' after a 404 status.
+        $attempt = SearchProviderAttempt::where('search_job_uuid', $job->uuid)->firstOrFail();
+        $this->assertSame('failed', $attempt->status);
+        $this->assertSame('failed', $attempt->outcome);
+        $this->assertNotNull($attempt->completed_at);
+        $this->assertStringContainsString('Provider job not found', (string) $attempt->error_message);
     }
 
     public function test_results_404_after_completed_fails_and_releases_fingerprint(): void
@@ -300,6 +307,13 @@ class SearchJobRealtimePollTest extends TestCase
         $this->assertNull($fresh->active_fingerprint);
         $this->assertNotNull($fresh->completed_at);
         $this->assertSame(0, $calls, 'importer must not run when results 404s');
+
+        // The provider attempt must be closed out by finalizeFailure() too.
+        $attempt = SearchProviderAttempt::where('search_job_uuid', $job->uuid)->firstOrFail();
+        $this->assertSame('failed', $attempt->status);
+        $this->assertSame('failed', $attempt->outcome);
+        $this->assertNotNull($attempt->completed_at);
+        $this->assertStringContainsString('Provider job not found', (string) $attempt->error_message);
     }
 
     public function test_completed_job_finalizes_once_and_releases_fingerprint(): void

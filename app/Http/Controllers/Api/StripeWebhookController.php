@@ -10,6 +10,7 @@ use App\Services\TopUpService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Stripe\Exception\SignatureVerificationException;
 use Stripe\Webhook;
 
@@ -135,6 +136,12 @@ class StripeWebhookController extends Controller
         $userId = (int) ($metadata['user_id'] ?? $session->metadata['user_id'] ?? $session->client_reference_id);
 
         if (!$package || !$userId) {
+            Log::warning('Stripe webhook: top-up metadata incomplete; nothing credited.', [
+                'package_id' => $metadata['package_id'] ?? null,
+                'user_id' => $metadata['user_id'] ?? null,
+                'session_id' => $session->id ?? null,
+            ]);
+
             return;
         }
 
@@ -150,6 +157,11 @@ class StripeWebhookController extends Controller
         $userId = (int) ($metadata['user_id'] ?? null);
 
         if (!$plan || !$userId) {
+            Log::warning('Stripe webhook: subscription metadata incomplete; no plan applied.', [
+                'plan_id' => $metadata['plan_id'] ?? null,
+                'user_id' => $metadata['user_id'] ?? null,
+            ]);
+
             return;
         }
 

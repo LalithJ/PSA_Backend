@@ -101,8 +101,8 @@ class SubscriptionService
         $base = rtrim((string) config('stripe.base_url'), '/');
         $successPath = config('stripe.success_url_subscription', '/plans');
         $cancelPath = config('stripe.cancel_url_subscription', '/plans');
-        $successUrl = config('stripe.success_url_absolute') ?: $base . '/' . ltrim($successPath, '/');
-        $cancelUrl = config('stripe.cancel_url_absolute') ?: $base . '/' . ltrim($cancelPath, '/');
+        $successUrl = config('stripe.success_url_absolute_subscription') ?: $base . '/' . ltrim($successPath, '/');
+        $cancelUrl = config('stripe.cancel_url_absolute_subscription') ?: $base . '/' . ltrim($cancelPath, '/');
 
         $session = $this->stripe()->checkout->sessions->create([
             'mode' => 'subscription',

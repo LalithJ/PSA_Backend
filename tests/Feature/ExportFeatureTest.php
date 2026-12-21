@@ -8,6 +8,7 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
+use Maatwebsite\Excel\Facades\Excel;
 use Tests\TestCase;
 
 class ExportFeatureTest extends TestCase
@@ -282,6 +283,43 @@ class ExportFeatureTest extends TestCase
 
         $this->assertStringContainsString("'=HYPERLINK", $content);
         $this->assertStringContainsString("'+SUM", $content);
+    }
+
+    public function test_export_rejects_more_than_5000_rows(): void
+    {
+        $user = $this->makeUser();
+
+        $rows = array_fill(0, 5001, ['person' => ['firstName' => 'A', 'lastName' => 'B']]);
+
+        $this->actingAs($user, 'sanctum')
+            ->postJson('/api/exports', ['format' => 'csv', 'data' => $rows])
+            ->assertStatus(422)
+            ->assertJsonValidationErrors('data');
+
+        $this->assertDatabaseCount('export_requests', 0);
+    }
+
+    public function test_export_failure_returns_generic_message_and_removes_the_file(): void
+    {
+        $user = $this->makeUser();
+
+        // Force the writer to fail with an internal path in the message.
+        Excel::shouldReceive('store')->once()->andThrow(new \RuntimeException('disk full: /var/secret/path'));
+
+        $response = $this->actingAs($user, 'sanctum')
+            ->postJson('/api/exports', $this->exportPayload());
+
+        $response->assertStatus(500)
+            ->assertJsonPath('success', false)
+            ->assertJsonPath('message', 'Export failed.');
+
+        // No internal detail may leak to the client.
+        $this->assertStringNotContainsString('disk full', $response->getContent());
+        $this->assertStringNotContainsString('/var/secret/path', $response->getContent());
+
+        // Nothing half-written is left on the private disk and no row is created.
+        $this->assertSame([], Storage::disk('local')->allFiles('exports'));
+        $this->assertDatabaseCount('export_requests', 0);
     }
 
     public function test_retired_connection_routes_are_not_registered(): void

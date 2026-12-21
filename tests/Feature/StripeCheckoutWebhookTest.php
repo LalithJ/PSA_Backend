@@ -271,6 +271,62 @@ class StripeCheckoutWebhookTest extends TestCase
         $this->assertStringContainsString('/plans', $params['success_url']);
     }
 
+    /**
+     * M-A: subscription checkout must honour the *_subscription absolute
+     * overrides and must NOT be hijacked by the top-up absolute overrides.
+     */
+    public function test_subscription_checkout_uses_subscription_absolute_overrides_only(): void
+    {
+        $user = $this->makeUser();
+        $starter = SubscriptionPlan::where('slug', 'starter')->first();
+
+        Config::set('stripe.success_url_absolute', 'https://topup.example.com/success');
+        Config::set('stripe.cancel_url_absolute', 'https://topup.example.com/cancel');
+        Config::set('stripe.success_url_absolute_subscription', 'https://subs.example.com/success');
+        Config::set('stripe.cancel_url_absolute_subscription', 'https://subs.example.com/cancel');
+
+        $fake = $this->fakeStripeClient();
+        $service = new SubscriptionService($fake['client']);
+
+        $service->subscribe($user, $starter, 'monthly');
+
+        $params = $fake['captured'][0];
+        $this->assertSame('https://subs.example.com/success', $params['success_url']);
+        $this->assertSame('https://subs.example.com/cancel', $params['cancel_url']);
+    }
+
+    /**
+     * The reverse guard: top-up checkout keeps using the top-up overrides and
+     * is not affected by the subscription ones.
+     */
+    public function test_topup_checkout_uses_topup_absolute_overrides_only(): void
+    {
+        $user = $this->makeUser();
+        $package = TopupPackage::create([
+            'name' => 'Reveal 100',
+            'credits' => 100,
+            'wallet' => 'reveal',
+            'price' => 39.00,
+            'stripe_price_id' => 'price_reveal_100',
+            'payment_gateway_required' => true,
+            'is_active' => true,
+        ]);
+
+        Config::set('stripe.success_url_absolute', 'https://topup.example.com/success');
+        Config::set('stripe.cancel_url_absolute', 'https://topup.example.com/cancel');
+        Config::set('stripe.success_url_absolute_subscription', 'https://subs.example.com/success');
+        Config::set('stripe.cancel_url_absolute_subscription', 'https://subs.example.com/cancel');
+
+        $fake = $this->fakeStripeClient();
+        $service = new TopUpService($fake['client']);
+
+        $service->purchase($user->id, $package->id);
+
+        $params = $fake['captured'][0];
+        $this->assertSame('https://topup.example.com/success', $params['success_url']);
+        $this->assertSame('https://topup.example.com/cancel', $params['cancel_url']);
+    }
+
     public function test_subscription_gateway_plan_uses_annual_price_when_requested(): void
     {
         $user = $this->makeUser();
@@ -364,6 +420,41 @@ class StripeCheckoutWebhookTest extends TestCase
             'type' => 'reveal_topup_credit',
             'amount' => 100,
         ]);
+    }
+
+    /**
+     * A top-up webhook whose package no longer exists must be acknowledged,
+     * credit nothing, and leave a warning in the log (no silent drop).
+     */
+    public function test_webhook_topup_with_missing_package_logs_a_warning_and_credits_nothing(): void
+    {
+        $user = $this->makeUser();
+        \Illuminate\Support\Facades\Log::spy();
+
+        $event = [
+            'id' => 'evt_test_missing_pkg',
+            'object' => 'event',
+            'type' => 'checkout.session.completed',
+            'data' => [
+                'object' => [
+                    'id' => 'cs_test_missing',
+                    'object' => 'checkout.session',
+                    'payment_status' => 'paid',
+                    'metadata' => [
+                        'user_id' => (string) $user->id,
+                        'package_id' => '999999',
+                    ],
+                ],
+            ],
+        ];
+
+        $signed = $this->signedPayload($event);
+        $this->postRaw('/api/stripe/webhook', $signed['payload'], $signed['header'])->assertOk();
+
+        $user->refresh();
+        $this->assertSame(0, $user->reveal_topup_credits);
+        $this->assertDatabaseCount('credit_transactions', 0);
+        \Illuminate\Support\Facades\Log::shouldHaveReceived('warning')->once();
     }
 
     public function test_webhook_subscription_completed_assigns_plan(): void

@@ -109,6 +109,12 @@ class SearchJobRunner
             $status = $this->provider->status($ref);
         } catch (ProviderJobNotFoundException $e) {
             $this->finish($job, SearchJob::STATUS_FAILED, 'Provider job not found');
+            $attempt?->update([
+                'status' => 'failed',
+                'outcome' => 'failed',
+                'error_message' => 'Provider job not found',
+                'completed_at' => now(),
+            ]);
             return ['uuid' => $job->uuid, 'status' => SearchJob::STATUS_FAILED,
                 'error' => 'provider_job_not_found'];
         } catch (\Throwable $e) {
@@ -259,6 +265,16 @@ class SearchJobRunner
             }
 
             $this->finish($locked, SearchJob::STATUS_FAILED, $message);
+
+            $locked->attempts()
+                ->orderByDesc('id')
+                ->first()
+                ?->update([
+                    'status' => 'failed',
+                    'outcome' => 'failed',
+                    'error_message' => $message,
+                    'completed_at' => now(),
+                ]);
 
             return ['uuid' => $locked->uuid, 'status' => SearchJob::STATUS_FAILED, 'error' => $error];
         });

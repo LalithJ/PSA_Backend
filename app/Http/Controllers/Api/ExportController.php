@@ -53,7 +53,7 @@ class ExportController extends Controller
         $request->merge(['format' => strtolower((string) $request->input('format', 'csv'))]);
 
         $validated = $request->validate([
-            'data' => 'required|array|min:1',
+            'data' => 'required|array|min:1|max:5000',
             'format' => 'nullable|in:csv,pdf,excel',
             'options' => 'nullable|array',
         ]);
@@ -148,9 +148,14 @@ class ExportController extends Controller
         } catch (\Exception $e) {
             Log::error('Export Error: ' . $e->getMessage());
 
+            // Never leave a half-written file behind on the private disk.
+            if (isset($filePath)) {
+                Storage::disk(self::DISK)->delete($filePath);
+            }
+
             return response()->json([
                 'success' => false,
-                'message' => 'Export failed: ' . $e->getMessage(),
+                'message' => 'Export failed.',
             ], 500);
         }
     }

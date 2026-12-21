@@ -226,7 +226,7 @@ class PeopleController extends Controller
             'results' => $results->values(),
             'jobUuid' => null,
             'message' => 'Found in local database',
-            'user' => $user ? $user->load('plan') : null,
+            'user' => $user,
             'meta' => [
                 'total' => $results->count(),
                 'remaining' => $user?->remaining_searches,
