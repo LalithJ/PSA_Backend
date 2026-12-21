@@ -129,6 +129,28 @@ class ExportFeatureTest extends TestCase
         return $export;
     }
 
+    /**
+     * Expiry gate: an expired subscription blocks export creation and download.
+     */
+    public function test_expired_subscription_blocks_export_store_and_download(): void
+    {
+        $owner = $this->makeUser();
+        $export = $this->makeExport($owner);
+        $owner->update(['subscription_expires_at' => now()->subDay()]);
+
+        $this->actingAs($owner, 'sanctum')
+            ->postJson('/api/exports', $this->exportPayload())
+            ->assertStatus(403)
+            ->assertJsonPath('code', 'subscription_expired');
+
+        $this->actingAs($owner, 'sanctum')
+            ->getJson("/api/exports/{$export->id}/download")
+            ->assertStatus(403)
+            ->assertJsonPath('code', 'subscription_expired');
+
+        $this->assertDatabaseCount('export_requests', 1);
+    }
+
     public function test_export_is_stored_privately_with_uuid_name_and_ownership_row(): void
     {
         $user = $this->makeUser();

@@ -19,6 +19,11 @@ return Application::configure(basePath: dirname(__DIR__))
 
         // Remove this line as it's redundant and can cause issues
         // $middleware->append(\Illuminate\Http\Middleware\HandleCors::class);
+
+        // Expiry gate (subscription_expired) applied per-route.
+        $middleware->alias([
+            'subscription.active' => \App\Http\Middleware\EnsureSubscriptionActive::class,
+        ]);
     })
     ->withExceptions(function (Exceptions $exceptions) {
         //

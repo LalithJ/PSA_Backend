@@ -30,7 +30,7 @@ Route::middleware(['auth:sanctum', 'throttle:api'])->group(function () {
     Route::post('/logout', [AuthController::class, 'logout']);
 
     // People search
-    Route::post('/people/search', [PeopleController::class, 'search']);
+    Route::post('/people/search', [PeopleController::class, 'search'])->middleware('subscription.active');
     Route::get('/people/{id}', [PeopleController::class, 'show']);
     Route::get('/my-contacts', [PeopleController::class, 'myContacts']);
 
@@ -45,8 +45,8 @@ Route::middleware(['auth:sanctum', 'throttle:api'])->group(function () {
 
     // Exports
     Route::get('/exports', [ExportController::class, 'index']);
-    Route::post('/exports', [ExportController::class, 'store']);
-    Route::get('/exports/{id}/download', [ExportController::class, 'download'])->name('exports.download');
+    Route::post('/exports', [ExportController::class, 'store'])->middleware('subscription.active');
+    Route::get('/exports/{id}/download', [ExportController::class, 'download'])->middleware('subscription.active')->name('exports.download');
 
     // Analytics
     Route::get('/analytics', [AnalyticsController::class, 'index']);
@@ -89,7 +89,7 @@ Route::middleware(['auth:sanctum', 'throttle:api'])->group(function () {
     // Route::get('/scraper-jobs/{scraperJob}', [ScraperJobController::class, 'show']);
 
     // email phone search
-      Route::post('/people/{personId}/reveal', [ContactRevealController::class, 'store']);
+      Route::post('/people/{personId}/reveal', [ContactRevealController::class, 'store'])->middleware('subscription.active');
       // NOTE: this is the SEPARATE email/phone-REVEAL domain (EmailScraperJob), NOT the Search-Jobs
       // people-search scraper. Renamed from /scraper/jobs/... to /emailscraper/jobs/... (2026-09-19)
       // to stop it being confused with the Search-Jobs scrape_jobs endpoints.
@@ -98,13 +98,13 @@ Route::middleware(['auth:sanctum', 'throttle:api'])->group(function () {
     // AI message composer (agent.md)
     Route::get('/generated-messages', [MessageController::class, 'index']);
     Route::get('/people/{contactId}/message-context', [MessageController::class, 'context']);
-    Route::post('/people/{contactId}/generate-message', [MessageController::class, 'generate']);
+    Route::post('/people/{contactId}/generate-message', [MessageController::class, 'generate'])->middleware('subscription.active');
     Route::get('/people/{contactId}/generated-messages', [MessageController::class, 'history']);
     Route::get('/generated-messages/{generatedMessage}', [MessageController::class, 'show']);
     Route::patch('/generated-messages/{generatedMessage}', [MessageController::class, 'update']);
 
     // Credit top-up (reveal + AI-gen wallets) — Stripe-ready
     Route::get('/topup-packages', [TopupController::class, 'packages']);
-    Route::post('/topup/purchase', [TopupController::class, 'purchase']);
+    Route::post('/topup/purchase', [TopupController::class, 'purchase'])->middleware('subscription.active');
 
 });

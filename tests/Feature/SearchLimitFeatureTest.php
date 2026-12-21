@@ -39,6 +39,7 @@ class SearchLimitFeatureTest extends TestCase
             $t->integer('reveal_topup_credits')->default(0);
             $t->integer('ai_gen_monthly_credits')->default(0);
             $t->integer('ai_gen_topup_credits')->default(0);
+            $t->timestamp('subscription_expires_at')->nullable();
             $t->timestamps();
         });
 
@@ -304,6 +305,52 @@ class SearchLimitFeatureTest extends TestCase
             ->assertOk()
             ->assertJsonCount(10, 'results')
             ->assertJsonPath('meta.total', 10);
+    }
+
+    /**
+     * Expiry gate: an expired subscription blocks search, while read-only
+     * endpoints (credits, plans) keep working so the SPA can show renewal.
+     */
+    public function test_expired_subscription_blocks_search_but_not_credits_or_plans(): void
+    {
+        $user = $this->userOn('starter');
+        $user->update(['subscription_expires_at' => now()->subDay()]);
+        $this->seedPeople(2);
+
+        $this->search($user)
+            ->assertStatus(403)
+            ->assertJsonPath('code', 'subscription_expired');
+
+        $this->actingAs($user, 'sanctum')->getJson('/api/user/credits')->assertOk();
+        $this->actingAs($user, 'sanctum')->getJson('/api/plans')->assertOk();
+    }
+
+    /**
+     * Grace days from the product config extend access past the expiry date.
+     */
+    public function test_expired_subscription_respects_grace_days_from_product_config(): void
+    {
+        $user = $this->userOn('starter');
+        $user->update(['subscription_expires_at' => now()->subDay()]);
+        $this->seedPeople(2);
+
+        config(['jvzoo.products' => [
+            'TEST-STARTER' => ['plan' => 'starter', 'initial_days' => 7, 'renewal_days' => 30, 'grace_days' => 3],
+        ]]);
+
+        $this->search($user)->assertOk();
+    }
+
+    /**
+     * NULL expiry means "no expiry" (legacy accounts) and is never blocked.
+     */
+    public function test_null_expiry_is_never_blocked(): void
+    {
+        $user = $this->userOn('starter');
+        $this->seedPeople(2);
+
+        $this->assertNull($user->fresh()->subscription_expires_at);
+        $this->search($user)->assertOk();
     }
 
     /**

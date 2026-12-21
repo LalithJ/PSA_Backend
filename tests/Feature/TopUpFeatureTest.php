@@ -38,6 +38,7 @@ class TopUpFeatureTest extends TestCase
             $t->integer('ai_gen_monthly_credits')->default(0);
             $t->integer('ai_gen_topup_credits')->default(0);
             $t->timestamp('ai_gen_last_reset_at')->nullable();
+            $t->timestamp('subscription_expires_at')->nullable();
             $t->timestamps();
         });
 
@@ -109,6 +110,23 @@ class TopUpFeatureTest extends TestCase
     }
 
     // ---- list packages -----------------------------------------------------
+
+    /**
+     * Expiry gate: an expired subscription blocks top-up purchases.
+     */
+    public function test_expired_subscription_blocks_topup_purchase(): void
+    {
+        $user = $this->makeUser();
+        $user->update(['subscription_expires_at' => now()->subDay()]);
+        $package = $this->makePackage('reveal', 50);
+
+        $this->postJson('/api/topup/purchase', ['package_id' => $package->id], $this->authHeaders($user))
+            ->assertStatus(403)
+            ->assertJsonPath('code', 'subscription_expired');
+
+        $user->refresh();
+        $this->assertSame(0, $user->reveal_topup_credits);
+    }
 
     /**
      * N9: an unknown wallet must fail loudly instead of silently crediting the
