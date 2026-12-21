@@ -316,6 +316,35 @@ class SearchJobRealtimePollTest extends TestCase
         $this->assertStringContainsString('Provider job not found', (string) $attempt->error_message);
     }
 
+    /**
+     * N11: attempts() is ordered by sequence ASC, so the newest attempt must be
+     * picked explicitly (sortByDesc('sequence')), not attempts->first().
+     */
+    public function test_show_reports_the_latest_attempt_by_sequence(): void
+    {
+        $user = $this->user();
+        $job = $this->makeJob($user, SearchJob::STATUS_RUNNING, 40);
+
+        $second = new SearchProviderAttempt();
+        $second->search_job_uuid = $job->uuid;
+        $second->provider = 'prospeo';
+        $second->sequence = 2;
+        $second->status = 'running';
+        $second->idempotency_key = (string) Str::uuid();
+        $second->provider_reference = 'ref-second';
+        $second->save();
+
+        $provider = \Mockery::mock(SearchProviderContract::class);
+        $provider->shouldReceive('status')->andReturn(['state' => 'pending', 'progress' => 40]);
+        $calls = 0;
+        $this->app->instance(SearchJobRunner::class, new SearchJobRunner($provider, $this->fakeImporter($calls)));
+
+        $this->actingAs($user, 'sanctum')
+            ->getJson("/api/search-jobs/{$job->uuid}")
+            ->assertOk()
+            ->assertJsonPath('providerReference', 'ref-second');
+    }
+
     public function test_completed_job_finalizes_once_and_releases_fingerprint(): void
     {
         $user = $this->user();

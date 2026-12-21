@@ -188,6 +188,28 @@ class ContactRevealEmptyValueTest extends TestCase
         $this->assertSame(1, EmailScraperJob::count());
     }
 
+    /**
+     * N12: a duplicate reveal returns the same shape as a fresh reveal
+     * (status/value/message) and charges nothing.
+     */
+    public function test_duplicate_reveal_returns_the_standard_shape_without_charging(): void
+    {
+        $user = $this->makeUser(5);
+        $person = $this->makePerson(json_encode(['john@acme.com']), null);
+        $headers = $this->authHeaders($user);
+
+        $this->postJson("/api/people/{$person->id}/reveal", ['type' => 'email'], $headers)->assertStatus(200);
+
+        $this->postJson("/api/people/{$person->id}/reveal", ['type' => 'email'], $headers)
+            ->assertStatus(200)
+            ->assertJsonPath('status', 'success')
+            ->assertJsonPath('message', 'Contact already revealed.');
+
+        $user->refresh();
+        $this->assertSame(4, $user->reveal_monthly_credits, 'a duplicate reveal must not charge again');
+        $this->assertSame(1, RevealedContact::count());
+    }
+
     public function test_real_email_still_reveals_and_charges_one_credit(): void
     {
         $user = $this->makeUser(5);

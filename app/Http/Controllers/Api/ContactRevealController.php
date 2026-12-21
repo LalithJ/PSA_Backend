@@ -95,7 +95,11 @@ use Illuminate\Support\Str;
                  ->exists();
  
              if ($alreadyRevealed) {
-                 return response()->json(['value' => $value]);
+                 return response()->json([
+                     'status' => 'success',
+                     'value' => $value,
+                     'message' => 'Contact already revealed.',
+                 ]);
              }
  
              // 💳 CHARGE CREDIT (concurrency-safe, shared logic) — same behaviour as before

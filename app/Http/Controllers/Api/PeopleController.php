@@ -890,6 +890,7 @@ class PeopleController extends Controller
         $contacts = $user->myContacts()
             ->with('person')
             ->orderByDesc('created_at')
+            ->limit(500)
             ->get();
 
         // Per-type reveal status (email vs phone) for all these person ids.

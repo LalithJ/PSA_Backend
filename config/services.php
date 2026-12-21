@@ -42,6 +42,8 @@ return [
         'timeout' => env('DEEPSEEK_TIMEOUT', 60),
         'max_tokens' => env('DEEPSEEK_MAX_TOKENS', 500),
         // 0 = thinking disabled (default, cheap plain text), 1 = thinking enabled.
+        // NOTE (N15): reasoning tokens count against max_tokens; with thinking on,
+        // the 500-token default can truncate the JSON answer and fail parsing.
         'thinking' => filter_var(env('DEEPSEEK_THINKING', 0), FILTER_VALIDATE_BOOLEAN),
     ],
 
