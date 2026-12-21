@@ -635,6 +635,100 @@ class StripeCheckoutWebhookTest extends TestCase
         $this->assertSame(100, $user->fresh()->reveal_topup_credits);
     }
 
+    /**
+     * Two different Stripe events for the SAME session (e.g. completed +
+     * async_payment_succeeded) must credit only once: the session id is in the
+     * ledger, so the second delivery is a 200 no-op.
+     */
+    public function test_two_events_for_the_same_session_credit_only_once(): void
+    {
+        $user = $this->makeUser();
+        $package = $this->makeTopupPackage();
+
+        $first = $this->signedPayload($this->paidTopUpEvent($user, $package, 'evt_same_session_1'));
+        $this->postRaw('/api/stripe/webhook', $first['payload'], $first['header'])->assertOk();
+
+        $second = $this->signedPayload($this->paidTopUpEvent($user, $package, 'evt_same_session_2'));
+        $this->postRaw('/api/stripe/webhook', $second['payload'], $second['header'])->assertOk();
+
+        $this->assertSame(100, $user->fresh()->reveal_topup_credits, 'The same session must never credit twice.');
+        $this->assertSame(1, \Illuminate\Support\Facades\DB::table('credit_transactions')->where('reference_id', 'cs_test_123')->count());
+    }
+
+    /**
+     * A dead-letter row must keep the user id even when it only existed in
+     * client_reference_id.
+     */
+    public function test_missing_package_dead_letter_keeps_the_resolved_user_id(): void
+    {
+        $user = $this->makeUser();
+
+        $event = [
+            'id' => 'evt_test_client_ref',
+            'object' => 'event',
+            'type' => 'checkout.session.completed',
+            'data' => [
+                'object' => [
+                    'id' => 'cs_test_client_ref',
+                    'object' => 'checkout.session',
+                    'payment_status' => 'paid',
+                    'client_reference_id' => (string) $user->id,
+                    'metadata' => [
+                        'package_id' => '999999',
+                    ],
+                ],
+            ],
+        ];
+
+        $signed = $this->signedPayload($event);
+        $this->postRaw('/api/stripe/webhook', $signed['payload'], $signed['header'])->assertOk();
+
+        $row = \Illuminate\Support\Facades\DB::table('payment_unfulfilled_events')->where('event_id', 'evt_test_client_ref')->first();
+        $this->assertNotNull($row);
+        $meta = json_decode((string) $row->metadata, true);
+        $this->assertSame($user->id, $meta['user_id']);
+    }
+
+    public function test_unfulfilled_command_replays_a_missing_user_row_with_a_user_override(): void
+    {
+        $user = $this->makeUser();
+        $package = $this->makeTopupPackage();
+
+        \Illuminate\Support\Facades\DB::table('payment_unfulfilled_events')->insert([
+            'provider' => 'stripe',
+            'event_id' => 'evt_replay_user',
+            'event_type' => 'checkout.session.completed',
+            'event_kind' => 'topup',
+            'reference' => 'cs_replay_user',
+            'metadata' => json_encode(['package_id' => $package->id, 'user_id' => null]),
+            'reason' => 'missing_user',
+            'status' => 'pending',
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        // Nonexistent override: fails cleanly and leaves the row pending.
+        $this->artisan('payments:unfulfilled', [
+            '--replay' => 'stripe:evt_replay_user',
+            '--confirm' => true,
+            '--user' => '999999',
+        ])->assertFailed();
+
+        $this->assertDatabaseHas('payment_unfulfilled_events', ['event_id' => 'evt_replay_user', 'status' => 'pending']);
+        $this->assertSame(0, $user->fresh()->reveal_topup_credits);
+
+        // Valid override: credits once.
+        $this->artisan('payments:unfulfilled', [
+            '--replay' => 'stripe:evt_replay_user',
+            '--confirm' => true,
+            '--user' => (string) $user->id,
+        ])->assertSuccessful();
+
+        $this->assertSame(100, $user->fresh()->reveal_topup_credits);
+        $this->assertDatabaseHas('payment_unfulfilled_events', ['event_id' => 'evt_replay_user', 'status' => 'replayed']);
+        $this->assertDatabaseHas('credit_transactions', ['reference_id' => 'cs_replay_user']);
+    }
+
     public function test_webhook_subscription_completed_assigns_plan(): void
     {
         $user = $this->makeUser();
@@ -780,13 +874,13 @@ class StripeCheckoutWebhookTest extends TestCase
             {
             }
 
-            public function applyTopUp(int $userId, TopupPackage $package, ?string $referenceId = null): void
+            public function applyTopUp(int $userId, TopupPackage $package, ?string $referenceId = null): bool
             {
                 if ($this->fail) {
                     throw new \RuntimeException('transient failure');
                 }
 
-                parent::applyTopUp($userId, $package, $referenceId);
+                return parent::applyTopUp($userId, $package, $referenceId);
             }
         };
 

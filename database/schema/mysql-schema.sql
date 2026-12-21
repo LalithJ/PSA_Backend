@@ -74,6 +74,7 @@ CREATE TABLE `credit_transactions` (
   `updated_at` timestamp NULL DEFAULT NULL,
   PRIMARY KEY (`id`),
   KEY `credit_transactions_user_id_type_index` (`user_id`,`type`),
+  KEY `credit_transactions_reference_id_index` (`reference_id`(191)),
   CONSTRAINT `credit_transactions_user_id_foreign` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;

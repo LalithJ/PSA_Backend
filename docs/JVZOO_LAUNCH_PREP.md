@@ -191,6 +191,14 @@ INSERT INTO `migrations` (`migration`, `batch`) VALUES
   ('2026_12_21_000005_add_subscription_state_to_users_table', @b),
   ('2026_12_21_000006_create_payment_unfulfilled_events_table', @b),
   ('2026_12_21_000007_create_jvzoo_ipn_events_table', @b);
+
+-- 000008: prefix index for the session-id ledger lookup (191 × 4 = 764 bytes, safe on 5.6+)
+ALTER TABLE `credit_transactions`
+  ADD INDEX `credit_transactions_reference_id_index` (`reference_id`(191));
+
+SET @b := (SELECT IFNULL(MAX(`batch`), 0) + 1 FROM `migrations`);
+INSERT INTO `migrations` (`migration`, `batch`) VALUES
+  ('2026_12_21_000008_add_reference_id_index_to_credit_transactions', @b);
 ```
 
 Rollback:
@@ -201,10 +209,12 @@ DROP TABLE IF EXISTS `payment_unfulfilled_events`;
 ALTER TABLE `users`
   DROP COLUMN `subscription_currency`, DROP COLUMN `subscription_price_paid`,
   DROP COLUMN `subscription_product_id`, DROP COLUMN `subscription_source`, DROP COLUMN `suspended_at`;
+ALTER TABLE `credit_transactions` DROP INDEX `credit_transactions_reference_id_index`;
 DELETE FROM `migrations` WHERE `migration` IN (
   '2026_12_21_000005_add_subscription_state_to_users_table',
   '2026_12_21_000006_create_payment_unfulfilled_events_table',
-  '2026_12_21_000007_create_jvzoo_ipn_events_table');
+  '2026_12_21_000007_create_jvzoo_ipn_events_table',
+  '2026_12_21_000008_add_reference_id_index_to_credit_transactions');
 ```
 
 ## 7. F6 — Stripe top-up wiring (done)
@@ -216,6 +226,14 @@ returning 200; if that insert throws, the claim is released (release wrapped in 
 unchanged = package id); the webhook passes the Stripe session id, and
 `payments:unfulfilled --replay=stripe:<evt_id> --confirm` checks the ledger for that session id
 before crediting (exactly-once). `fulfilSubscription()` untouched.
+
+The webhook path now runs the same guard: `applyTopUp()` returns `false` (no credit) when a
+non-empty reference (the Stripe session id) already exists for that user — checked under the
+user row lock, so two events for the same session (e.g. `completed` + `async_payment_succeeded`)
+credit once. Direct purchases pass no reference and keep the package-id fallback, so repeat
+purchases and other users are unaffected. Replay overrides for rows that lost ids:
+`payments:unfulfilled --replay=stripe:<evt> --user=<id> --package=<id> --confirm` (validated;
+an invalid override fails and leaves the row pending).
 
 ## 5. Secret handling
 

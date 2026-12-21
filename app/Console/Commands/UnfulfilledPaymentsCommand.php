@@ -17,7 +17,9 @@ class UnfulfilledPaymentsCommand extends Command
 {
     protected $signature = 'payments:unfulfilled
         {--replay= : provider:event_id to replay (dry-run unless --confirm)}
-        {--confirm : actually replay}';
+        {--confirm : actually replay}
+        {--user= : stripe replay override — user id when the dead-letter row lost it}
+        {--package= : stripe replay override — top-up package id when the row lost it}';
 
     protected $description = 'List (and optionally replay) payment events that could not be fulfilled.';
 
@@ -77,7 +79,7 @@ class UnfulfilledPaymentsCommand extends Command
 
         return $provider === 'jvzoo'
             ? $this->replayJvzoo($row, $eventId, $confirm, $processor)
-            : $this->replayStripe($row, $eventId, $confirm);
+            : $this->replayStripe($row, $eventId, $confirm, $this->option('user'), $this->option('package'));
     }
 
     private function replayJvzoo(object $row, string $eventId, bool $confirm, JvzooIpnProcessor $processor): int
@@ -130,10 +132,32 @@ class UnfulfilledPaymentsCommand extends Command
      * Stripe top-up replay: exactly-once via the dead-letter row lock and a
      * ledger check on credit_transactions.reference_id = session id.
      */
-    private function replayStripe(object $row, string $eventId, bool $confirm): int
+    private function replayStripe(object $row, string $eventId, bool $confirm, ?string $userOption = null, ?string $packageOption = null): int
     {
         $meta = json_decode((string) $row->metadata, true) ?: [];
         $sessionId = (string) ($row->reference ?? ($meta['session_id'] ?? ''));
+
+        // Optional overrides: a missing_user / missing_package row has no usable
+        // id in metadata, so the operator can supply it (validated below).
+        if ($userOption !== null && $userOption !== '') {
+            $userId = (int) $userOption;
+            if (! \App\Models\User::find($userId)) {
+                $this->error("User not found: {$userOption}. The dead-letter row was left pending.");
+
+                return self::FAILURE;
+            }
+            $meta['user_id'] = $userId;
+        }
+
+        if ($packageOption !== null && $packageOption !== '') {
+            $packageId = (int) $packageOption;
+            if (! \App\Models\TopupPackage::find($packageId)) {
+                $this->error("Top-up package not found: {$packageOption}. The dead-letter row was left pending.");
+
+                return self::FAILURE;
+            }
+            $meta['package_id'] = $packageId;
+        }
 
         if (! $confirm) {
             $this->info('[dry-run] would replay: ' . json_encode([

@@ -112,6 +112,44 @@ class TopUpFeatureTest extends TestCase
     // ---- list packages -----------------------------------------------------
 
     /**
+     * The session-id ledger guard only applies when a reference is passed; a
+     * direct purchase passes none, so repeat purchases of the same package
+     * (and a second user's first purchase) must still credit.
+     */
+    public function test_repeat_direct_purchases_of_the_same_package_each_credit(): void
+    {
+        $user = $this->makeUser();
+        $package = $this->makePackage('reveal', 50);
+
+        $this->postJson('/api/topup/purchase', ['package_id' => $package->id], $this->authHeaders($user))
+            ->assertStatus(201);
+        $this->postJson('/api/topup/purchase', ['package_id' => $package->id], $this->authHeaders($user))
+            ->assertStatus(201);
+
+        $this->assertSame(100, $user->fresh()->reveal_topup_credits);
+        $this->assertDatabaseCount('credit_transactions', 2);
+    }
+
+    public function test_two_users_can_each_buy_the_same_package(): void
+    {
+        $first = $this->makeUser();
+        $second = $this->makeUser();
+        $package = $this->makePackage('reveal', 50);
+
+        $this->postJson('/api/topup/purchase', ['package_id' => $package->id], $this->authHeaders($first))
+            ->assertStatus(201);
+
+        // The Sanctum RequestGuard caches the resolved user within one test process.
+        \Illuminate\Support\Facades\Auth::guard('sanctum')->forgetUser();
+
+        $this->postJson('/api/topup/purchase', ['package_id' => $package->id], $this->authHeaders($second))
+            ->assertStatus(201);
+
+        $this->assertSame(50, $first->fresh()->reveal_topup_credits);
+        $this->assertSame(50, $second->fresh()->reveal_topup_credits);
+    }
+
+    /**
      * Expiry gate: an expired subscription blocks top-up purchases.
      */
     public function test_expired_subscription_blocks_topup_purchase(): void

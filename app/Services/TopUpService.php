@@ -140,13 +140,30 @@ class TopUpService
      * Concurrency-safe (locks the user row). Used directly by the non-payment
      * fallback and will be called from the Stripe webhook.
      */
-    public function applyTopUp(int $userId, TopupPackage $package, ?string $referenceId = null): void
+    public function applyTopUp(int $userId, TopupPackage $package, ?string $referenceId = null): bool
     {
-        DB::transaction(function () use ($userId, $package, $referenceId) {
+        return DB::transaction(function () use ($userId, $package, $referenceId) {
             $user = User::where('id', $userId)->lockForUpdate()->first();
 
             if (!$user) {
                 throw new RuntimeException('User not found.');
+            }
+
+            // Idempotency for a caller-supplied reference (the Stripe session id):
+            // if this user's ledger already has that reference, do not credit
+            // again. Runs under the user row lock, so two concurrent deliveries
+            // for the same session serialise and only one credits.
+            // Only when a reference is passed: direct purchases pass null and
+            // fall back to reference_id = package id (shared across users), so
+            // checking that would wrongly block repeat purchases.
+            if ($referenceId !== null && $referenceId !== '') {
+                $alreadyCredited = CreditTransaction::where('user_id', $user->id)
+                    ->where('reference_id', $referenceId)
+                    ->exists();
+
+                if ($alreadyCredited) {
+                    return false;
+                }
             }
 
             $amount = $package->credits;
@@ -167,6 +184,8 @@ class TopUpService
                 // session id so a replay can check the ledger for double-credit.
                 'reference_id' => $referenceId ?? (string) $package->id,
             ]);
+
+            return true;
         });
     }
 

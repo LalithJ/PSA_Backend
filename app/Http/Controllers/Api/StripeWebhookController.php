@@ -161,7 +161,8 @@ class StripeWebhookController extends Controller
                 'reference' => (string) ($session->id ?? ''),
                 'metadata' => [
                     'package_id' => $metadata['package_id'] ?? null,
-                    'user_id' => $metadata['user_id'] ?? null,
+                    // resolved id (may come from client_reference_id), null when 0
+                    'user_id' => $userId ?: null,
                     'session_id' => $session->id ?? null,
                 ],
                 'reason' => !$package ? 'missing_package' : 'missing_user',
@@ -170,7 +171,16 @@ class StripeWebhookController extends Controller
             return;
         }
 
-        $this->topUps->applyTopUp($userId, $package, ($session->id ?? null) ?: null);
+        // applyTopUp() is idempotent on a non-empty reference (the session id):
+        // a second delivery for the same session (different event id) is a no-op.
+        $credited = $this->topUps->applyTopUp($userId, $package, ($session->id ?? null) ?: null);
+
+        if (! $credited) {
+            Log::info('Stripe webhook: session already credited; skipping duplicate.', [
+                'session_id' => $session->id ?? null,
+                'event_id' => $eventId,
+            ]);
+        }
     }
 
     /**
