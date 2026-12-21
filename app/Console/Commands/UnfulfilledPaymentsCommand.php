@@ -52,14 +52,14 @@ class UnfulfilledPaymentsCommand extends Command
     {
         [$provider, $eventId] = array_pad(explode(':', $spec, 2), 2, '');
 
-        if ($provider !== 'jvzoo') {
-            $this->error("Replay for provider '{$provider}' is not available yet (Stripe top-up replay lands with F6).");
+        if (! in_array($provider, ['jvzoo', 'stripe'], true)) {
+            $this->error("Unknown provider '{$provider}' (expected jvzoo or stripe).");
 
             return self::FAILURE;
         }
 
         $row = DB::table('payment_unfulfilled_events')
-            ->where('provider', 'jvzoo')
+            ->where('provider', $provider)
             ->where('event_id', $eventId)
             ->first();
 
@@ -75,6 +75,13 @@ class UnfulfilledPaymentsCommand extends Command
             return self::SUCCESS;
         }
 
+        return $provider === 'jvzoo'
+            ? $this->replayJvzoo($row, $eventId, $confirm, $processor)
+            : $this->replayStripe($row, $eventId, $confirm);
+    }
+
+    private function replayJvzoo(object $row, string $eventId, bool $confirm, JvzooIpnProcessor $processor): int
+    {
         $event = DB::table('jvzoo_ipn_events')->where('event_key', $eventId)->first();
 
         if (! $event) {
@@ -115,6 +122,67 @@ class UnfulfilledPaymentsCommand extends Command
         });
 
         $this->info("Replay outcome: {$status}");
+
+        return self::SUCCESS;
+    }
+
+    /**
+     * Stripe top-up replay: exactly-once via the dead-letter row lock and a
+     * ledger check on credit_transactions.reference_id = session id.
+     */
+    private function replayStripe(object $row, string $eventId, bool $confirm): int
+    {
+        $meta = json_decode((string) $row->metadata, true) ?: [];
+        $sessionId = (string) ($row->reference ?? ($meta['session_id'] ?? ''));
+
+        if (! $confirm) {
+            $this->info('[dry-run] would replay: ' . json_encode([
+                'event_id' => $eventId,
+                'reason' => $row->reason,
+                'package_id' => $meta['package_id'] ?? null,
+                'user_id' => $meta['user_id'] ?? null,
+                'session_id' => $sessionId,
+            ]));
+            $this->line('Re-run with --confirm to replay.');
+
+            return self::SUCCESS;
+        }
+
+        $outcome = DB::transaction(function () use ($row, $meta, $sessionId) {
+            $locked = DB::table('payment_unfulfilled_events')->where('id', $row->id)->lockForUpdate()->first();
+
+            if (! $locked || $locked->status !== 'pending') {
+                return 'skipped';
+            }
+
+            $package = \App\Models\TopupPackage::find((int) ($meta['package_id'] ?? 0));
+            $userId = (int) ($meta['user_id'] ?? 0);
+
+            if (! $package || ! $userId) {
+                return 'still_missing_data';
+            }
+
+            if ($sessionId !== '' && DB::table('credit_transactions')->where('reference_id', $sessionId)->exists()) {
+                DB::table('payment_unfulfilled_events')->where('id', $row->id)->update([
+                    'status' => 'ignored',
+                    'updated_at' => now(),
+                ]);
+
+                return 'already_fulfilled';
+            }
+
+            app(\App\Services\TopUpService::class)->applyTopUp($userId, $package, $sessionId !== '' ? $sessionId : null);
+
+            DB::table('payment_unfulfilled_events')->where('id', $row->id)->update([
+                'status' => 'replayed',
+                'replayed_at' => now(),
+                'updated_at' => now(),
+            ]);
+
+            return 'replayed';
+        });
+
+        $this->info("Replay outcome: {$outcome}");
 
         return self::SUCCESS;
     }

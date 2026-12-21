@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Models\SubscriptionPlan;
 use App\Models\TopupPackage;
+use App\Services\Payments\UnfulfilledPayments;
 use App\Services\SubscriptionService;
 use App\Services\TopUpService;
 use Illuminate\Http\JsonResponse;
@@ -46,6 +47,7 @@ class StripeWebhookController extends Controller
     public function __construct(
         private TopUpService $topUps,
         private SubscriptionService $subscriptions,
+        private UnfulfilledPayments $unfulfilled,
     ) {
     }
 
@@ -92,13 +94,21 @@ class StripeWebhookController extends Controller
 
         try {
             if (!empty($metadata['package_id'])) {
-                $this->fulfilTopUp($session, $metadata);
+                $this->fulfilTopUp($session, $metadata, $eventId, (string) $event->type);
             } elseif (!empty($metadata['plan_id'])) {
                 $this->fulfilSubscription($metadata);
             }
         } catch (\Throwable $e) {
-            // Release the claim so Stripe's retry can fulfil the event.
-            $this->releaseEvent($eventId);
+            // Release the claim so Stripe's retry can fulfil the event. If the
+            // release itself fails the claim row survives and the retry gets
+            // "duplicate" — that residual case means the DB itself is failing;
+            // report() is then the only signal.
+            try {
+                $this->releaseEvent($eventId);
+            } catch (\Throwable $releaseError) {
+                report($releaseError);
+            }
+
             report($e);
 
             return response()->json(['message' => 'Fulfilment failed'], 500);
@@ -129,8 +139,12 @@ class StripeWebhookController extends Controller
 
     /**
      * Apply a confirmed top-up to the package's wallet.
+     *
+     * F6 (top-up only): a missing package or user id is dead-lettered BEFORE
+     * returning 200. If that insert fails the exception propagates, the claim
+     * is released and Stripe gets a 500 to retry — the event is never lost.
      */
-    private function fulfilTopUp($session, $metadata): void
+    private function fulfilTopUp($session, $metadata, string $eventId = '', string $eventType = ''): void
     {
         $package = TopupPackage::find((int) $metadata['package_id']);
         $userId = (int) ($metadata['user_id'] ?? $session->metadata['user_id'] ?? $session->client_reference_id);
@@ -142,10 +156,21 @@ class StripeWebhookController extends Controller
                 'session_id' => $session->id ?? null,
             ]);
 
+            $this->unfulfilled->record('stripe', $eventId, 'topup', [
+                'event_type' => $eventType,
+                'reference' => (string) ($session->id ?? ''),
+                'metadata' => [
+                    'package_id' => $metadata['package_id'] ?? null,
+                    'user_id' => $metadata['user_id'] ?? null,
+                    'session_id' => $session->id ?? null,
+                ],
+                'reason' => !$package ? 'missing_package' : 'missing_user',
+            ]);
+
             return;
         }
 
-        $this->topUps->applyTopUp($userId, $package);
+        $this->topUps->applyTopUp($userId, $package, ($session->id ?? null) ?: null);
     }
 
     /**

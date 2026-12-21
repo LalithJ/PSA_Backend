@@ -138,6 +138,85 @@ Gated = `subscription.active` middleware (403 `subscription_expired` when expire
 - The expiry gate also blocks when `suspended_at` is set, regardless of expiry or grace days; grace days
   are resolved from `subscription_product_id` (fallback: plan, then `default_grace_days`).
 
+## 6. Production SQL for migrations 000005–000007 (manual alternative to `php artisan migrate --force`)
+
+Take a DB backup first. All additive (new columns / new tables).
+
+```sql
+ALTER TABLE `users`
+  ADD COLUMN `suspended_at` TIMESTAMP NULL AFTER `subscription_expires_at`,
+  ADD COLUMN `subscription_source` VARCHAR(32) NULL AFTER `suspended_at`,
+  ADD COLUMN `subscription_product_id` VARCHAR(64) NULL AFTER `subscription_source`,
+  ADD COLUMN `subscription_price_paid` DECIMAL(10,2) NULL AFTER `subscription_product_id`,
+  ADD COLUMN `subscription_currency` VARCHAR(3) NULL DEFAULT 'USD' AFTER `subscription_price_paid`;
+
+CREATE TABLE IF NOT EXISTS `payment_unfulfilled_events` (
+  `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  `provider` VARCHAR(32) NOT NULL,
+  `event_id` VARCHAR(255) NOT NULL,
+  `event_type` VARCHAR(64) NULL,
+  `event_kind` VARCHAR(32) NOT NULL,
+  `reference` VARCHAR(255) NULL,
+  `metadata` JSON NULL,
+  `reason` VARCHAR(64) NOT NULL,
+  `status` VARCHAR(16) NOT NULL DEFAULT 'pending',
+  `replayed_at` TIMESTAMP NULL,
+  `created_at` TIMESTAMP NULL,
+  `updated_at` TIMESTAMP NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `payment_unfulfilled_events_provider_event_id_unique` (`provider`,`event_id`),
+  KEY `payment_unfulfilled_events_status_created_at_index` (`status`,`created_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `jvzoo_ipn_events` (
+  `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  `event_key` VARCHAR(64) NOT NULL,
+  `receipt` VARCHAR(128) NULL,
+  `transaction_type` VARCHAR(32) NULL,
+  `product_id` VARCHAR(64) NULL,
+  `status` VARCHAR(16) NOT NULL DEFAULT 'received',
+  `error` TEXT NULL,
+  `payload` JSON NOT NULL,
+  `processed_at` TIMESTAMP NULL,
+  `created_at` TIMESTAMP NULL,
+  `updated_at` TIMESTAMP NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `jvzoo_ipn_events_event_key_unique` (`event_key`),
+  KEY `jvzoo_ipn_events_receipt_index` (`receipt`),
+  KEY `jvzoo_ipn_events_status_created_at_index` (`status`,`created_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+SET @b := (SELECT IFNULL(MAX(`batch`), 0) + 1 FROM `migrations`);
+INSERT INTO `migrations` (`migration`, `batch`) VALUES
+  ('2026_12_21_000005_add_subscription_state_to_users_table', @b),
+  ('2026_12_21_000006_create_payment_unfulfilled_events_table', @b),
+  ('2026_12_21_000007_create_jvzoo_ipn_events_table', @b);
+```
+
+Rollback:
+
+```sql
+DROP TABLE IF EXISTS `jvzoo_ipn_events`;
+DROP TABLE IF EXISTS `payment_unfulfilled_events`;
+ALTER TABLE `users`
+  DROP COLUMN `subscription_currency`, DROP COLUMN `subscription_price_paid`,
+  DROP COLUMN `subscription_product_id`, DROP COLUMN `subscription_source`, DROP COLUMN `suspended_at`;
+DELETE FROM `migrations` WHERE `migration` IN (
+  '2026_12_21_000005_add_subscription_state_to_users_table',
+  '2026_12_21_000006_create_payment_unfulfilled_events_table',
+  '2026_12_21_000007_create_jvzoo_ipn_events_table');
+```
+
+## 7. F6 — Stripe top-up wiring (done)
+
+`StripeWebhookController::fulfilTopUp()` now dead-letters a missing package / missing user id
+(`payment_unfulfilled_events`, provider `stripe`, kind `topup`, reference = session id) BEFORE
+returning 200; if that insert throws, the claim is released (release wrapped in try/catch) and
+500 is returned so Stripe retries. `applyTopUp()` takes an optional `$referenceId` (default
+unchanged = package id); the webhook passes the Stripe session id, and
+`payments:unfulfilled --replay=stripe:<evt_id> --confirm` checks the ledger for that session id
+before crediting (exactly-once). `fulfilSubscription()` untouched.
+
 ## 5. Secret handling
 
 `JVZOO_IPN_SECRET` lives in the local `.env` only (gitignored); `.env.example` carries an empty
