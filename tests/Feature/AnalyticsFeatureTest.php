@@ -93,6 +93,46 @@ class AnalyticsFeatureTest extends TestCase
         }
     }
 
+    /**
+     * N3: JSON null positions unquote to the string 'null' in MySQL. They (and
+     * empty strings) must be excluded in SQL so they neither appear as "null"
+     * nor occupy the LIMIT 7 slots.
+     */
+    public function test_top_positions_excludes_json_null_and_empty_values_before_the_limit(): void
+    {
+        $user = $this->makeUser();
+
+        // 9 empty-ish buckets that would fill the LIMIT 7 window on their own.
+        foreach (array_merge(array_fill(0, 7, null), ['', '']) as $empty) {
+            SearchHistory::create([
+                'user_id' => $user->id,
+                'query' => 'x',
+                'filters' => ['position' => $empty],
+                'results_count' => 1,
+            ]);
+        }
+
+        SearchHistory::create([
+            'user_id' => $user->id,
+            'query' => 'x',
+            'filters' => ['position' => 'CEO'],
+            'results_count' => 1,
+        ]);
+
+        $response = $this->actingAs($user, 'sanctum')
+            ->getJson('/api/analytics')
+            ->assertOk()
+            ->assertJsonCount(7, 'topSearchedPositions')
+            ->assertJsonPath('topSearchedPositions.0.position', 'CEO')
+            ->assertJsonPath('topSearchedPositions.0.count', 1);
+
+        $positions = collect($response->json('topSearchedPositions'))->pluck('position')->all();
+        $this->assertNotContains('null', $positions, 'the literal "null" must never appear');
+        $this->assertNotContains('', array_slice($positions, 0, 1), 'empty buckets must not outrank real positions');
+        // Remaining 6 slots are the usual padding.
+        $this->assertSame(['CEO', '', '', '', '', '', ''], $positions);
+    }
+
     public function test_top_positions_are_aggregated_and_padded(): void
     {
         $user = $this->makeUser();

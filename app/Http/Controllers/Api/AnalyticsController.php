@@ -39,6 +39,11 @@ class AnalyticsController extends Controller
         $topPositions = SearchHistory::where('user_id', $userId)
             ->where('created_at', '>=', $startDate)
             ->whereNotNull('filters')
+            // MySQL: JSON_UNQUOTE(JSON_EXTRACT(...)) turns a JSON null into the
+            // 4-char string 'null', so exclude both '' and 'null' in SQL BEFORE
+            // grouping/limiting (filtering after LIMIT 7 let empty buckets crowd
+            // out real positions and leaked the literal 'null') (N3).
+            ->whereRaw("JSON_UNQUOTE(JSON_EXTRACT(filters, '$.position')) NOT IN ('', 'null')")
             ->selectRaw("JSON_UNQUOTE(JSON_EXTRACT(filters, '$.position')) as position, COUNT(*) as count")
             ->groupBy('position')
             ->orderByDesc('count')

@@ -72,7 +72,7 @@ class AiGenCreditService
         $available = $user->ai_gen_monthly_credits + $user->ai_gen_topup_credits;
 
         if ($available < $cost) {
-            throw new RuntimeException('Insufficient AI generation credits.');
+            throw new \App\Exceptions\InsufficientAiGenCreditsException('Insufficient AI generation credits.');
         }
 
         // Deduct ai_gen_monthly_credits first, then fall back to ai_gen_topup_credits.
