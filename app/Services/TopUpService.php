@@ -151,11 +151,12 @@ class TopUpService
 
             $amount = $package->credits;
 
-            if ($package->wallet === 'ai_gen') {
-                $user->increment('ai_gen_topup_credits', $amount);
-            } else {
-                $user->increment('reveal_topup_credits', $amount);
-            }
+            // Fail loudly on an unknown wallet instead of silently crediting reveal (N9).
+            match ($package->wallet) {
+                'ai_gen' => $user->increment('ai_gen_topup_credits', $amount),
+                'reveal' => $user->increment('reveal_topup_credits', $amount),
+                default => throw new \InvalidArgumentException("Unknown top-up wallet: {$package->wallet}"),
+            };
 
             CreditTransaction::create([
                 'user_id' => $user->id,

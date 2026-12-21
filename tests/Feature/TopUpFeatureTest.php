@@ -110,6 +110,30 @@ class TopUpFeatureTest extends TestCase
 
     // ---- list packages -----------------------------------------------------
 
+    /**
+     * N9: an unknown wallet must fail loudly instead of silently crediting the
+     * reveal wallet.
+     */
+    public function test_unknown_wallet_throws_instead_of_crediting_reveal(): void
+    {
+        $user = $this->makeUser();
+        $package = $this->makePackage('ai', 50);
+
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('Unknown top-up wallet: ai');
+
+        (new \App\Services\TopUpService())->applyTopUp($user->id, $package);
+    }
+
+    public function test_transaction_type_throws_for_unknown_wallet(): void
+    {
+        $package = $this->makePackage('ai', 50);
+
+        $this->expectException(\InvalidArgumentException::class);
+
+        $package->transactionType();
+    }
+
     public function test_packages_lists_all_wallets(): void
     {
         $reveal = $this->makePackage('reveal', 10);

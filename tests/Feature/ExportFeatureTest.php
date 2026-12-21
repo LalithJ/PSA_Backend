@@ -322,6 +322,62 @@ class ExportFeatureTest extends TestCase
         $this->assertDatabaseCount('export_requests', 0);
     }
 
+    /**
+     * N7: malformed entries are rejected instead of throwing a 500.
+     */
+    public function test_export_rejects_malformed_data_entries(): void
+    {
+        $user = $this->makeUser();
+
+        $this->actingAs($user, 'sanctum')
+            ->postJson('/api/exports', ['format' => 'csv', 'data' => ['x']])
+            ->assertStatus(422)
+            ->assertJsonValidationErrors('data.0');
+
+        $this->assertDatabaseCount('export_requests', 0);
+    }
+
+    /**
+     * N7: nested arrays inside a row must be flattened, not crash implode() or
+     * htmlspecialchars() during CSV / PDF generation.
+     */
+    public function test_export_flattens_nested_values_instead_of_500(): void
+    {
+        $user = $this->makeUser();
+
+        $payload = [
+            'format' => 'csv',
+            'options' => [
+                'includeSkills' => true,
+                'includeEducation' => true,
+                'includeBio' => true,
+            ],
+            'data' => [[
+                'person' => [
+                    'firstName' => 'Nested',
+                    'lastName' => 'Values',
+                    'skills' => [['nested'], 'PHP'],
+                    'education' => ['bad', ['degree' => 'BSc', 'institution' => 'Uni']],
+                    'bio' => ['x' => 1],
+                ],
+            ]],
+        ];
+
+        $response = $this->actingAs($user, 'sanctum')
+            ->postJson('/api/exports', $payload)
+            ->assertOk();
+
+        $export = ExportRequest::findOrFail($response->json('id'));
+        $content = Storage::disk('local')->get($export->file_path);
+        $this->assertStringContainsString('Nested Values', $content);
+        $this->assertStringContainsString('PHP', $content);
+
+        // PDF path renders through Blade (htmlspecialchars) - must not 500 either.
+        $this->actingAs($user, 'sanctum')
+            ->postJson('/api/exports', array_merge($payload, ['format' => 'pdf']))
+            ->assertOk();
+    }
+
     public function test_retired_connection_routes_are_not_registered(): void
     {
         $user = $this->makeUser();

@@ -148,6 +148,27 @@ class AuthRegistrationTest extends TestCase
         $this->assertNotNull($user->profile);
     }
 
+    /**
+     * N8: avatar_url must be an http(s) URL — data:/javascript:/file: are rejected.
+     */
+    public function test_profile_update_rejects_non_http_avatar_schemes(): void
+    {
+        $token = $this->postJson('/api/register', $this->registerPayload())->json('token');
+
+        $headers = ['Authorization' => 'Bearer ' . $token, 'Accept' => 'application/json'];
+
+        foreach (['javascript:alert(1)', 'data:image/png;base64,AAAA', 'file:///etc/passwd'] as $bad) {
+            $this->withHeaders($headers)
+                ->putJson('/api/user/profile', ['avatar_url' => $bad])
+                ->assertStatus(422)
+                ->assertJsonValidationErrors('avatar_url');
+        }
+
+        $this->withHeaders($headers)
+            ->putJson('/api/user/profile', ['avatar_url' => 'https://cdn.example.com/a.png'])
+            ->assertOk();
+    }
+
     public function test_new_user_registers_even_when_starter_requires_payment_gateway(): void
     {
         // A Starter marked payment_gateway_required must NOT block account creation.

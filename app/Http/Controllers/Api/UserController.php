@@ -26,7 +26,7 @@ class UserController extends Controller
             'phone' => 'sometimes|nullable|string|max:20',
             'location' => 'sometimes|nullable|string|max:255',
             'bio' => 'sometimes|nullable|string',
-            'avatar_url' => 'sometimes|nullable|url',
+            'avatar_url' => 'sometimes|nullable|url:http,https',
         ]);
 
         // 1. Update User Table (Names and Email)
