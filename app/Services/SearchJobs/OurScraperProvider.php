@@ -63,6 +63,13 @@ class OurScraperProvider implements SearchProviderContract
         $resp = $this->client()->get(
             $this->baseUrl . '/internal/scraper-searches/' . rawurlencode($providerReference)
         );
+
+        // P1: mirror PythonProviderServiceClient — a 404 is a terminal
+        // "provider job not found", not a generic failure.
+        if ($resp->status() === 404) {
+            throw new ProviderJobNotFoundException('Provider job not found');
+        }
+
         if ($resp->failed()) {
             throw new RuntimeException('OurScraperProvider status failed: ' . $resp->status());
         }
@@ -74,6 +81,17 @@ class OurScraperProvider implements SearchProviderContract
         $resp = $this->client()->get(
             $this->baseUrl . '/internal/scraper-searches/' . rawurlencode($providerReference) . '/results'
         );
+
+        if ($resp->status() === 404) {
+            throw new ProviderJobNotFoundException('Provider job not found');
+        }
+
+        // P1: 409 (not ready yet) is an empty result set, matching
+        // PythonProviderServiceClient (the runner keeps the job running).
+        if ($resp->status() === 409) {
+            return [];
+        }
+
         if ($resp->failed()) {
             throw new RuntimeException('OurScraperProvider results failed: ' . $resp->status());
         }

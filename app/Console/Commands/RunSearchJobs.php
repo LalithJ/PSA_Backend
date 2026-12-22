@@ -27,7 +27,8 @@ class RunSearchJobs extends Command
 
     public function handle(): int
     {
-        $limit = (int) $this->option('limit');
+        // P7: clamp the batch size.
+        $limit = max(1, min(500, (int) $this->option('limit')));
 
         $active = SearchJob::query()
             ->whereNotIn('status', SearchJob::TERMINAL)
@@ -42,7 +43,15 @@ class RunSearchJobs extends Command
 
         $counts = [];
         foreach ($active as $job) {
-            $out = $this->runner->runJob($job->uuid);
+            // P8: one failing job must never abort the loop for the rest.
+            try {
+                $out = $this->runner->runJob($job->uuid);
+            } catch (\Throwable $e) {
+                report($e);
+                $counts['error'] = ($counts['error'] ?? 0) + 1;
+                $this->line(sprintf('[%s] %s -> error: %s', substr($job->uuid, 0, 8), $job->uuid, $e->getMessage()));
+                continue;
+            }
             $st = $out['status'] ?? 'unknown';
             $counts[$st] = ($counts[$st] ?? 0) + 1;
             $this->line(sprintf('[%s] %s → %s', substr($job->uuid, 0, 8), $job->uuid, $st));

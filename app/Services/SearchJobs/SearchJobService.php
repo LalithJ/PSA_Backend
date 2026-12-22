@@ -162,6 +162,13 @@ class SearchJobService
 
         try {
             $resp = $this->provider->start($job->search_params ?? [], $idem);
+
+            // P2: a start() without a providerReference is a failed start: throw
+            // inside the try so H2 removes the orphan attempt/job instead of
+            // poisoning the permanent dedup fingerprint with a dead job.
+            if (empty($resp['providerReference'])) {
+                throw new \RuntimeException('Provider did not return a providerReference.');
+            }
         } catch (\Throwable $e) {
             // The job never started. Remove the row so the permanent all-status
             // fingerprint dedup cannot reuse a dead job forever (H2).
@@ -171,7 +178,7 @@ class SearchJobService
             throw $e;
         }
 
-        $attempt->provider_reference = $resp['providerReference'] ?? null;
+        $attempt->provider_reference = $resp['providerReference'];
         $attempt->save();
     }
 

@@ -38,18 +38,32 @@ class ReconcileEmailScraperJobs extends Command
     {
         $limit = max(1, (int) $this->option('limit'));
 
+        // R3: terminal jobs (completed / failed) and expired holds first, so a
+        // stream of fresh pending/processing holds cannot starve them.
         $holds = CreditHold::query()
-            ->where('wallet', 'reveal')
-            ->where('status', CreditHold::STATUS_HELD)
-            ->where('holdable_type', EmailScraperJob::class)
-            ->orderBy('id')
+            ->where('credit_holds.wallet', 'reveal')
+            ->where('credit_holds.status', CreditHold::STATUS_HELD)
+            ->where('credit_holds.holdable_type', EmailScraperJob::class)
+            ->leftJoin('email_scraper_jobs', 'email_scraper_jobs.id', '=', 'credit_holds.holdable_id')
+            ->orderByRaw("CASE
+                WHEN email_scraper_jobs.status IN ('completed', 'failed') THEN 0
+                WHEN credit_holds.expires_at IS NOT NULL AND credit_holds.expires_at < ? THEN 0
+                WHEN email_scraper_jobs.status IS NULL THEN 1
+                ELSE 2 END", [now()])
+            ->orderBy('credit_holds.id')
             ->limit($limit)
+            ->select('credit_holds.*')
             ->get();
 
         foreach ($holds as $hold) {
-            DB::transaction(function () use ($hold, $credits, $reveal) {
-                $this->reconcileOne($hold, $credits, $reveal);
-            });
+            // R3: one bad hold must not block the rest of the batch.
+            try {
+                DB::transaction(function () use ($hold, $credits, $reveal) {
+                    $this->reconcileOne($hold, $credits, $reveal);
+                });
+            } catch (\Throwable $e) {
+                report($e);
+            }
         }
 
         return self::SUCCESS;
