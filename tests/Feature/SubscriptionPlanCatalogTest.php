@@ -9,7 +9,7 @@ use Tests\TestCase;
 
 /**
  * JVZoo campaign catalog: 2026_12_21_000004_update_plan_prices_and_ai_credits
- * (Starter $9 / 300 AI, Pro $39 / 1,000 AI, Enterprise $79, annual_price zeroed).
+ * (Starter $15 / 300 AI, Pro $39 / 1,000 AI, Enterprise $79, annual_price zeroed).
  */
 class SubscriptionPlanCatalogTest extends TestCase
 {
@@ -63,7 +63,7 @@ class SubscriptionPlanCatalogTest extends TestCase
 
         $starter = DB::table('subscription_plans')->where('slug', 'starter')->first();
         $this->assertSame(300, (int) $starter->ai_gen_limit);
-        $this->assertEquals(9.00, (float) $starter->price);
+        $this->assertEquals(15.00, (float) $starter->price);
         $this->assertEquals(0.00, (float) $starter->annual_price);
         $this->assertSame(1000, (int) $starter->monthly_search_limit);
         $this->assertSame(30, (int) $starter->max_results_per_query);
@@ -84,7 +84,7 @@ class SubscriptionPlanCatalogTest extends TestCase
         $this->migration()->up();
         $this->migration()->up();
 
-        $this->assertEquals(9.00, (float) DB::table('subscription_plans')->where('slug', 'starter')->value('price'));
+        $this->assertEquals(15.00, (float) DB::table('subscription_plans')->where('slug', 'starter')->value('price'));
 
         $this->migration()->down();
 

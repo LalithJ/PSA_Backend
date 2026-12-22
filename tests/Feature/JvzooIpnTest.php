@@ -587,4 +587,44 @@ class JvzooIpnTest extends TestCase
             'password_confirmation' => 'AnotherPass123!',
         ])->assertStatus(422)->assertJsonPath('code', 'invalid_set_password_token');
     }
+
+    /**
+     * Live product wiring (owner 2026-12-22): product 463081 is the single
+     * Dissemify SaaS product — $3 trial for 7 days, then a $15/month starter
+     * rebill. Uses the REAL config/jvzoo.php products map.
+     */
+    public function test_live_product_463081_is_a_7_day_starter_trial_that_rebills_monthly_at_15(): void
+    {
+        config(['jvzoo.products' => (require config_path('jvzoo.php'))['products']]);
+
+        $product = config('jvzoo.products.463081');
+        $this->assertSame('starter', $product['plan']);
+        $this->assertSame(7, $product['initial_days']);
+        $this->assertSame(30, $product['renewal_days']);
+        $this->assertEquals(15.00, $product['price']);
+
+        // SALE: trial account, 7 days.
+        $this->postIpn($this->payload(['cproditem' => '463081', 'ctransamount' => '3.00', 'ctransreceipt' => 'RCPT-LIVE-1']))->assertOk();
+        $user = User::where('email', 'jane@example.com')->firstOrFail();
+        $this->assertSame('starter', $user->plan->slug);
+        $this->assertSame('463081', $user->subscription_product_id);
+        $this->assertTrue($user->subscription_expires_at->between(now()->addDays(7)->subMinute(), now()->addDays(7)->addMinute()));
+
+        // BILL: rebill extends by 30 days and resets the monthly credits.
+        $user->update(['reveal_monthly_credits' => 5, 'ai_gen_monthly_credits' => 1]);
+        $expiryBefore = $user->subscription_expires_at->copy();
+
+        $this->postIpn($this->payload([
+            'cproditem' => '463081',
+            'ctransaction' => 'BILL',
+            'ctransamount' => '15.00',
+            'ctransreceipt' => 'RCPT-LIVE-2',
+        ]))->assertOk();
+
+        $user->refresh();
+        $this->assertTrue($user->subscription_expires_at->between($expiryBefore->copy()->addDays(30)->subMinute(), $expiryBefore->copy()->addDays(30)->addMinute()));
+        $this->assertSame(300, $user->reveal_monthly_credits);
+        $this->assertSame(300, $user->ai_gen_monthly_credits);
+        $this->assertSame(0, \Illuminate\Support\Facades\DB::table('payment_unfulfilled_events')->count());
+    }
 }

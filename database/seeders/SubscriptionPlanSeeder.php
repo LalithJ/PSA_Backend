@@ -30,7 +30,7 @@ class SubscriptionPlanSeeder extends Seeder
                 'daily_search_limit' => 200,
                 'ai_gen_limit' => 300,
                 'max_results_per_query' => 30,
-                'price' => 9.00,
+                'price' => 15.00,
                 'annual_price' => 0.00,
                 'currency' => 'USD',
                 'stripe_product_id' => null,

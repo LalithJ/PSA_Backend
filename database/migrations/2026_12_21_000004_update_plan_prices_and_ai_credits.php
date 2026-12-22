@@ -5,7 +5,7 @@ use Illuminate\Support\Facades\DB;
 
 /**
  * JVZoo campaign catalog (owner decision, 2026-12-21):
- *   Starter  $9/mo  300 reveal, 300 AI, 1,000 searches/mo, 30/query  (trial $3/7d is a JVZoo product setting)
+ *   Starter  $15/mo 300 reveal, 300 AI, 1,000 searches/mo, 30/query  (trial $3/7d is a JVZoo product setting)
  *   Pro      $39/mo 1,000 reveal, 1,000 AI, 10,000 searches/mo, 50/query
  *   Enterprise $79/mo (limits unchanged)
  * No annual pricing in this campaign -> annual_price zeroed.
@@ -17,7 +17,7 @@ return new class extends Migration
     public function up(): void
     {
         $plans = [
-            'starter' => ['ai_gen_limit' => 300, 'price' => 9.00, 'annual_price' => 0.00],
+            'starter' => ['ai_gen_limit' => 300, 'price' => 15.00, 'annual_price' => 0.00],
             'pro' => ['ai_gen_limit' => 1000, 'price' => 39.00, 'annual_price' => 0.00],
             'enterprise' => ['price' => 79.00, 'annual_price' => 0.00],
         ];

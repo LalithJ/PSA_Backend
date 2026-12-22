@@ -26,7 +26,10 @@ return [
     | production .env / config — the values below are placeholders for the
     | campaign catalog:
     |
-    |   starter  : trial $3 for 7 days, then $9/month (initial_days = 7)
+    |   463081   : the ONE live product "Dissemify - B2B Lead Intelligence & AI
+    |              Prospecting Platform (Dissemify SaaS) (Compliance)" —
+    |              $3 trial for 7 days, then $15/month starter rebill
+    |              (initial_days = 7, renewal_days = 30, price = 15.00)
     |   pro      : $39/month (initial_days = 0)
     |   enterprise: $79/month, outside the trial funnel (initial_days = 0)
     |
@@ -39,9 +42,12 @@ return [
     'products' => [
         // A product is a TRIAL when initial_days > 0 (SALE expiry = now + initial_days).
         // renewal_days = null means "never renews" (one-time / trial that ends),
-        // so a BILL for it is flagged. price is the configured display price.
-        // 'PRODUCT_ID_STARTER_TRIAL' => ['plan' => 'starter', 'initial_days' => 7, 'renewal_days' => null, 'grace_days' => 0, 'price' => 3.00],
-        // 'PRODUCT_ID_STARTER_MONTHLY' => ['plan' => 'starter', 'initial_days' => 0, 'renewal_days' => 30, 'grace_days' => 0, 'price' => 9.00],
+        // so a BILL for it is flagged. price is the configured display price
+        // (the base plan monthly cost; BILL renews at that cost).
+        //
+        // LIVE product (owner, 2026-12-22): one product, $3 trial -> $15/month
+        // starter rebill. The plan renews monthly at the base plan cost.
+        '463081' => ['plan' => 'starter', 'initial_days' => 7, 'renewal_days' => 30, 'grace_days' => 0, 'price' => 15.00],
         // 'PRODUCT_ID_PRO' => ['plan' => 'pro', 'initial_days' => 0, 'renewal_days' => 30, 'grace_days' => 0, 'price' => 39.00],
         // 'PRODUCT_ID_ENTERPRISE' => ['plan' => 'enterprise', 'initial_days' => 0, 'renewal_days' => 30, 'grace_days' => 0, 'price' => 79.00],
     ],

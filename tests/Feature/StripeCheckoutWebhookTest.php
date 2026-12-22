@@ -151,7 +151,7 @@ class StripeCheckoutWebhookTest extends TestCase
 
         $now = now();
         $plans = [
-            ['slug' => 'starter', 'code' => 'starter', 'name' => 'Starter', 'reveal_monthly_credits' => 300, 'monthly_search_limit' => 1000, 'daily_search_limit' => 200, 'ai_gen_limit' => 300, 'max_results_per_query' => 30, 'price' => 9.00, 'annual_price' => 0.00, 'currency' => 'USD', 'stripe_monthly_price_id' => 'price_start_m', 'stripe_annual_price_id' => 'price_start_a', 'is_active' => true, 'payment_gateway_required' => true, 'created_at' => $now, 'updated_at' => $now],
+            ['slug' => 'starter', 'code' => 'starter', 'name' => 'Starter', 'reveal_monthly_credits' => 300, 'monthly_search_limit' => 1000, 'daily_search_limit' => 200, 'ai_gen_limit' => 300, 'max_results_per_query' => 30, 'price' => 15.00, 'annual_price' => 0.00, 'currency' => 'USD', 'stripe_monthly_price_id' => 'price_start_m', 'stripe_annual_price_id' => 'price_start_a', 'is_active' => true, 'payment_gateway_required' => true, 'created_at' => $now, 'updated_at' => $now],
             ['slug' => 'pro', 'code' => 'pro', 'name' => 'Pro', 'reveal_monthly_credits' => 1000, 'monthly_search_limit' => 10000, 'daily_search_limit' => 800, 'ai_gen_limit' => 1000, 'max_results_per_query' => 50, 'price' => 39.00, 'annual_price' => 0.00, 'currency' => 'USD', 'stripe_monthly_price_id' => 'price_pro_m', 'stripe_annual_price_id' => 'price_pro_a', 'is_active' => true, 'payment_gateway_required' => false, 'created_at' => $now, 'updated_at' => $now],
         ];
         foreach ($plans as $p) {

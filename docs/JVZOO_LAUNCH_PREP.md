@@ -18,7 +18,7 @@ create an account or change a plan.
 
 | Plan | Reveal | AI gen | Search/mo | Max/query | Price | Annual |
 | --- | --- | --- | --- | --- | --- | --- |
-| Starter | 300 | **300** (was 100) | 1,000 | 30 | **$9** (was $19) | **0** (was $190) |
+| Starter | 300 | **300** (was 100) | 1,000 | 30 | **$15** (was $19) | **0** (was $190) |
 | Pro | 1,000 | **1,000** (was 300) | 10,000 | 50 | **$39** (was $49) | **0** (was $490) |
 | Enterprise | 5,000 | 1,000 | 50,000 | 70 | **$79** (was $99) | **0** (was $990) |
 
@@ -28,7 +28,7 @@ idempotent (update by slug) and reversible (`down()` restores the old values).
 Manual SQL (if not using `php artisan migrate --force`):
 
 ```sql
-UPDATE `subscription_plans` SET `ai_gen_limit` = 300, `price` = 9.00,  `annual_price` = 0.00 WHERE `slug` = 'starter';
+UPDATE `subscription_plans` SET `ai_gen_limit` = 300, `price` = 15.00, `annual_price` = 0.00 WHERE `slug` = 'starter';
 UPDATE `subscription_plans` SET `ai_gen_limit` = 1000, `price` = 39.00, `annual_price` = 0.00 WHERE `slug` = 'pro';
 UPDATE `subscription_plans` SET `price` = 79.00, `annual_price` = 0.00 WHERE `slug` = 'enterprise';
 
@@ -77,7 +77,7 @@ SELECT p.`slug`, COUNT(*) AS users
    "manage your plan at the store" message.
 3. **Price display** — `SubscriptionPlans.tsx` renders "Annual billing available ($X/yr)" when
    `priceAnnual` > 0; zeroing `annual_price` hides it automatically, but the monthly price text
-   must show the new $9 / $39 / $79 and the Starter trial ($3 for 7 days, then $9/mo).
+   must show the new $15 / $39 / $79 and the Starter trial ($3 for 7 days, then $15/mo).
 4. **Set-password page** — new route (e.g. `/set-password?token=…`) calling a new API endpoint
    for the e-mailed link the IPN sends to new buyers.
 5. **Reactivate / suspended screen** — when the backend returns `subscription_expired` (or a

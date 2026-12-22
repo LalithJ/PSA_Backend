@@ -91,7 +91,7 @@ class PlanFeatureTest extends TestCase
 
         $now = now();
         $plans = [
-            ['slug' => 'starter', 'code' => 'starter', 'name' => 'Starter', 'reveal_monthly_credits' => 300, 'monthly_search_limit' => 1000, 'ai_gen_limit' => 300, 'max_results_per_query' => 30, 'price' => 9.00, 'annual_price' => 0.00, 'currency' => 'USD', 'is_active' => true, 'created_at' => $now, 'updated_at' => $now],
+            ['slug' => 'starter', 'code' => 'starter', 'name' => 'Starter', 'reveal_monthly_credits' => 300, 'monthly_search_limit' => 1000, 'ai_gen_limit' => 300, 'max_results_per_query' => 30, 'price' => 15.00, 'annual_price' => 0.00, 'currency' => 'USD', 'is_active' => true, 'created_at' => $now, 'updated_at' => $now],
             ['slug' => 'pro', 'code' => 'pro', 'name' => 'Pro', 'reveal_monthly_credits' => 1000, 'monthly_search_limit' => 10000, 'ai_gen_limit' => 1000, 'max_results_per_query' => 50, 'price' => 39.00, 'annual_price' => 0.00, 'currency' => 'USD', 'is_active' => true, 'created_at' => $now, 'updated_at' => $now],
             ['slug' => 'enterprise', 'code' => 'enterprise', 'name' => 'Enterprise', 'reveal_monthly_credits' => 5000, 'monthly_search_limit' => 50000, 'ai_gen_limit' => 1000, 'max_results_per_query' => 70, 'price' => 79.00, 'annual_price' => 0.00, 'currency' => 'USD', 'is_active' => true, 'created_at' => $now, 'updated_at' => $now],
             ['slug' => 'inactive', 'code' => 'inactive', 'name' => 'Inactive', 'reveal_monthly_credits' => 1, 'monthly_search_limit' => 1, 'ai_gen_limit' => 1, 'max_results_per_query' => 1, 'price' => 1.00, 'annual_price' => 1.00, 'currency' => 'USD', 'is_active' => false, 'created_at' => $now, 'updated_at' => $now],
@@ -138,7 +138,7 @@ class PlanFeatureTest extends TestCase
             ->assertJsonPath('plans.0.reveal_monthly_credits', 300)
             ->assertJsonPath('plans.0.ai_gen_limit', 300)
             ->assertJsonPath('plans.0.max_results_per_query', 30)
-            ->assertJsonPath('plans.0.price_monthly', 9)
+            ->assertJsonPath('plans.0.price_monthly', 15)
             ->assertJsonPath('plans.0.price_annual', 0)
             ->assertJsonPath('plans.0.currency', 'USD')
             ->assertJsonPath('plans.2.slug', 'enterprise');
