@@ -10,7 +10,9 @@ use App\Models\EmailScraperJob;
  use App\Models\Person;
  use App\Models\CreditTransaction;
  use App\Models\User;
- use App\Services\CreditService;
+ use App\Services\ContactMessageContextBuilder;
+ use App\Services\ContactRevealService;
+use App\Services\CreditService;
  use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
  
@@ -30,7 +32,7 @@ use Illuminate\Support\Str;
          $totalCredits = $user->reveal_monthly_credits + $user->reveal_topup_credits;
  
          // If contact exists already in DB
-         if (!empty($contactValue)) {
+         if ($this->hasContactValue($person, $type)) {
  
              $actualCost = $cost;
  
@@ -52,6 +54,16 @@ use Illuminate\Support\Str;
      /**
       * SAFE REVEAL LOGIC (CONCURRENCY SAFE)
       */
+     /**
+      * True when the person actually carries a revealable value. PHP's
+      * !empty() treats the JSON-encoded empties ('[]', '""', 'null') and
+      * whitespace as values, which charged a credit and returned '[]'.
+      */
+     private function hasContactValue(Person $person, string $type): bool
+     {
+         return $this->revealService()->hasContactValue($person, $type);
+     }
+
      private function processReveal($userId, $person, $type, $cost, $value)
      {
          return DB::transaction(function () use ($userId, $person, $type, $cost, $value) {
@@ -73,9 +85,43 @@ use Illuminate\Support\Str;
                  ->exists();
  
              if ($alreadyRevealed) {
-                 return response()->json(['value' => $value]);
+                 // A hold may still be open for this person/type (e.g. a second
+                 // job completed after the reveal): refund it, never keep it.
+                 $staleHold = $this->activeHold($user->id, $person, $type);
+                 if ($staleHold) {
+                     $this->creditService()->releaseHold($staleHold, "Refund: {$type} already revealed for {$person->first_name} {$person->last_name}");
+                 }
+
+                 return response()->json([
+                     'status' => 'success',
+                     'value' => $value,
+                     'message' => 'Contact already revealed.',
+                 ]);
              }
- 
+
+             // Two-phase reveal: if the background enrichment already reserved
+             // a credit for this person/type, CAPTURE it instead of charging
+             // again (the reservation is the payment).
+             $hold = $this->activeHold($user->id, $person, $type);
+
+             if ($hold) {
+                 $this->creditService()->captureHold($hold);
+                 $transaction = CreditTransaction::find($hold->credit_transaction_id);
+
+                 $this->revealService()->createRevealRecords(
+                     $user->id,
+                     $person,
+                     $type,
+                     $transaction?->id,
+                 );
+
+                 return response()->json([
+                     'status' => 'success',
+                     'value' => $value,
+                     'message' => 'Contact revealed successfully.'
+                 ]);
+             }
+
              // 💳 CHARGE CREDIT (concurrency-safe, shared logic) — same behaviour as before
              try {
                  $transaction = $this->creditService()->charge(
@@ -93,28 +139,10 @@ use Illuminate\Support\Str;
                      'current' => $this->creditService()->availableCredits($user->id),
                  ], 403);
              }
- 
+
              // 🧾 REVEAL RECORD (protected by DB constraint anyway)
-             RevealedContact::create([
-                 'user_id' => $user->id,
-                 'person_id' => $person->id,
-                 'type' => $type,
-                 'credit_transaction_id' => $transaction->id
-             ]);
- 
-             // 📇 SYNC CONTACTS
-             MyContact::updateOrCreate(
-                 [
-                     'user_id' => $user->id,
-                     'person_id' => $person->id
-                 ],
-                 [
-                     'source' => 'reveal',
-                     'is_revealed' => true,
-                     'revealed_at' => now()
-                 ]
-             );
- 
+             $this->revealService()->createRevealRecords($user->id, $person, $type, $transaction->id);
+
              return response()->json([
     'status' => 'success',
     'value' => $value,
@@ -128,6 +156,7 @@ use Illuminate\Support\Str;
       */
      private function processDiscovery($userId, $person, $type, $cost)
      {
+        try {
         return DB::transaction(function () use ($userId, $person, $type, $cost) {
 
             // ✅ LOCK USER ROW
@@ -166,13 +195,13 @@ use Illuminate\Support\Str;
                      'current' => $availableCredits,
                  ], 403);
              }
- 
+
 
  
              // 🚀 TRIGGER EMAIL/PHONE SCRAPER JOB
              $jobUuid = (string) Str::uuid();
- 
-             EmailScraperJob::create([
+
+             $job = EmailScraperJob::create([
                  'user_id' => $user->id,
                  'job_uuid' => $jobUuid,
                  'status' => 'pending',
@@ -187,7 +216,20 @@ use Illuminate\Support\Str;
                  ],
                  'started_at' => now(),
              ]);
- 
+
+             // 💳 RESERVE ONE CREDIT NOW (hold -> capture on found, release on
+             // fail/timeout). Without this a user with 1 credit could trigger
+             // unlimited background enrichments. The hold lives on the job so
+             // the server can finalize/refund it without the browser.
+             $this->creditService()->hold(
+                 $user->id,
+                 $cost,
+                 "Hold: {$type} reveal for {$person->first_name} {$person->last_name}",
+                 $jobUuid,
+                 $job,
+                 now()->addMinutes((int) config('credits.reveal_hold_ttl_minutes', 15)),
+             );
+
              return response()->json([
                  'success' => true,
                  'type' => 'scraper_triggered',
@@ -196,6 +238,38 @@ use Illuminate\Support\Str;
                  'message' => 'No local results found. Background search initiated.'
              ], 202);
          });
+        } catch (\App\Exceptions\InsufficientRevealCreditsException $e) {
+            // U9: only the insufficient-credits condition maps to 403; any other
+            // RuntimeException (e.g. a misconfigured hold) propagates as a 500.
+            return $this->insufficientCreditsResponse(
+                $this->creditService()->availableCredits($userId),
+                $cost,
+            );
+        }
+     }
+
+     /**
+      * The open (held) reservation for this user + person + type, if any.
+      */
+     private function activeHold(int $userId, Person $person, string $type): ?\App\Models\CreditHold
+     {
+         $jobIds = EmailScraperJob::where('user_id', $userId)
+             ->where('match_type', $type)
+             ->where('search_params->person_id', $person->id)
+             ->pluck('id');
+
+         if ($jobIds->isEmpty()) {
+             return null;
+         }
+
+         return \App\Models\CreditHold::where('user_id', $userId)
+             ->where('wallet', 'reveal')
+             ->where('status', \App\Models\CreditHold::STATUS_HELD)
+             ->where('holdable_type', EmailScraperJob::class)
+             ->whereIn('holdable_id', $jobIds)
+             ->orderByDesc('id')
+             ->lockForUpdate()
+             ->first();
      }
  
      /**
@@ -235,5 +309,10 @@ use Illuminate\Support\Str;
      private function creditService(): \App\Services\CreditService
      {
          return app(\App\Services\CreditService::class);
+     }
+
+     private function revealService(): ContactRevealService
+     {
+         return app(ContactRevealService::class);
      }
  }

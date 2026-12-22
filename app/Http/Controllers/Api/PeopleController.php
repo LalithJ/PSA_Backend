@@ -150,30 +150,34 @@ class PeopleController extends Controller
         // Filters
         if (!empty($validated['name'])) {
             // 1. Split the name into parts (e.g., ["Wasim", "Jabbar"])
-            $nameParts = explode(' ', trim($validated['name']));
+            // No /u modifier: it makes preg_split() return false on invalid UTF-8
+            // input, which then crashed the foreach below (F1). Splitting on
+            // ASCII whitespace does not need Unicode mode.
+            $nameParts = preg_split('/\s+/', trim($validated['name']), -1, PREG_SPLIT_NO_EMPTY);
 
             $query->where(function ($q) use ($nameParts) {
                 foreach ($nameParts as $part) {
+                    $pattern = '%' . $this->escapeLike($part) . '%';
                     // 2. Ensure each part of the search exists in either first or last name
-                    $q->where(function ($inner) use ($part) {
-                        $inner->where('first_name', 'like', "%{$part}%")
-                            ->orWhere('last_name', 'like', "%{$part}%");
+                    $q->where(function ($inner) use ($pattern) {
+                        $inner->whereRaw("first_name LIKE ? ESCAPE '!'", [$pattern])
+                            ->orWhereRaw("last_name LIKE ? ESCAPE '!'", [$pattern]);
                     });
                 }
             });
         }
 
         if (!empty($validated['company'])) {
-            $query->where('company', 'like', "%{$validated['company']}%");
+            $query->whereRaw("company LIKE ? ESCAPE '!'", ['%' . $this->escapeLike($validated['company']) . '%']);
         }
 
         if (!empty($validated['title'])) {
-            $titleTerms = preg_split('/[\s,;]+/u', trim($validated['title']), -1, PREG_SPLIT_NO_EMPTY);
+            $titleTerms = preg_split('/[\s,;]+/', trim($validated['title']), -1, PREG_SPLIT_NO_EMPTY);
 
             foreach ($titleTerms as $titleTerm) {
                 $titleTerm = trim($titleTerm, " \t\n\r\0\x0B,;");
                 if ($titleTerm !== '') {
-                    $query->where('position', 'like', "%{$titleTerm}%");
+                    $query->whereRaw("position LIKE ? ESCAPE '!'", ['%' . $this->escapeLike($titleTerm) . '%']);
                 }
             }
         }
@@ -226,7 +230,7 @@ class PeopleController extends Controller
             'results' => $results->values(),
             'jobUuid' => null,
             'message' => 'Found in local database',
-            'user' => $user ? $user->load('plan') : null,
+            'user' => $user,
             'meta' => [
                 'total' => $results->count(),
                 'remaining' => $user?->remaining_searches,
@@ -289,7 +293,9 @@ class PeopleController extends Controller
             'searchJobUuid' => $created['jobUuid'],
             'jobUuid' => $created['jobUuid'],       // keep alias field so React's poll path still works during cutover
             'message' => $created['reused']
-                ? 'An identical search is already running; subscribed to it to avoid a duplicate.'
+                ? ((in_array($created['status'] ?? null, [\App\Models\SearchJob::STATUS_PENDING, \App\Models\SearchJob::STATUS_RUNNING], true))
+                    ? 'An identical search is already running; subscribed to it to avoid a duplicate.'
+                    : 'An identical search already exists; reusing its results.')
                 : 'No local results found. Background search initiated.',
         ], 202);
     }
@@ -404,6 +410,15 @@ class PeopleController extends Controller
                 $locationQuery->orWhereIn(\DB::raw('UPPER(country_code)'), ['GB', 'UK', 'GBR']);
             }
         });
+    }
+
+    /**
+     * Escape LIKE wildcards so user input cannot turn into '%' / '_' scans.
+     * Pair with ESCAPE '!' in the SQL (same convention as whereLocationComponent).
+     */
+    private function escapeLike(string $term): string
+    {
+        return str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $term);
     }
 
     private function whereLocationComponent($query, string $column, string $term): void
@@ -878,6 +893,7 @@ class PeopleController extends Controller
         $contacts = $user->myContacts()
             ->with('person')
             ->orderByDesc('created_at')
+            ->limit(500)
             ->get();
 
         // Per-type reveal status (email vs phone) for all these person ids.

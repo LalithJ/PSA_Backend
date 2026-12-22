@@ -5,9 +5,11 @@ namespace Tests\Feature;
 use App\Models\ExportRequest;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
+use Maatwebsite\Excel\Facades\Excel;
 use Tests\TestCase;
 
 class ExportFeatureTest extends TestCase
@@ -127,6 +129,28 @@ class ExportFeatureTest extends TestCase
         return $export;
     }
 
+    /**
+     * Expiry gate: an expired subscription blocks export creation and download.
+     */
+    public function test_expired_subscription_blocks_export_store_and_download(): void
+    {
+        $owner = $this->makeUser();
+        $export = $this->makeExport($owner);
+        $owner->update(['subscription_expires_at' => now()->subDays(5)]);
+
+        $this->actingAs($owner, 'sanctum')
+            ->postJson('/api/exports', $this->exportPayload())
+            ->assertStatus(403)
+            ->assertJsonPath('code', 'subscription_expired');
+
+        $this->actingAs($owner, 'sanctum')
+            ->getJson("/api/exports/{$export->id}/download")
+            ->assertStatus(403)
+            ->assertJsonPath('code', 'subscription_expired');
+
+        $this->assertDatabaseCount('export_requests', 1);
+    }
+
     public function test_export_is_stored_privately_with_uuid_name_and_ownership_row(): void
     {
         $user = $this->makeUser();
@@ -241,6 +265,36 @@ class ExportFeatureTest extends TestCase
             ->assertJsonPath('exports.0.downloadUrl', $mine->download_url);
     }
 
+    /**
+     * F7: the exports list must be bounded like the other N13 lists.
+     */
+    public function test_index_is_capped_at_500_rows(): void
+    {
+        $owner = $this->makeUser();
+        $now = now();
+
+        $rows = [];
+        for ($i = 0; $i < 501; $i++) {
+            $rows[] = [
+                'id' => (string) Str::uuid(),
+                'user_id' => $owner->id,
+                'format' => 'csv',
+                'status' => 'completed',
+                'created_at' => $now,
+                'updated_at' => $now,
+            ];
+        }
+
+        foreach (array_chunk($rows, 200) as $chunk) {
+            DB::table('export_requests')->insert($chunk);
+        }
+
+        $this->actingAs($owner, 'sanctum')
+            ->getJson('/api/exports')
+            ->assertOk()
+            ->assertJsonCount(500, 'exports');
+    }
+
     public function test_export_requires_data_and_valid_format(): void
     {
         $user = $this->makeUser();
@@ -282,6 +336,99 @@ class ExportFeatureTest extends TestCase
 
         $this->assertStringContainsString("'=HYPERLINK", $content);
         $this->assertStringContainsString("'+SUM", $content);
+    }
+
+    public function test_export_rejects_more_than_5000_rows(): void
+    {
+        $user = $this->makeUser();
+
+        $rows = array_fill(0, 5001, ['person' => ['firstName' => 'A', 'lastName' => 'B']]);
+
+        $this->actingAs($user, 'sanctum')
+            ->postJson('/api/exports', ['format' => 'csv', 'data' => $rows])
+            ->assertStatus(422)
+            ->assertJsonValidationErrors('data');
+
+        $this->assertDatabaseCount('export_requests', 0);
+    }
+
+    public function test_export_failure_returns_generic_message_and_removes_the_file(): void
+    {
+        $user = $this->makeUser();
+
+        // Force the writer to fail with an internal path in the message.
+        Excel::shouldReceive('store')->once()->andThrow(new \RuntimeException('disk full: /var/secret/path'));
+
+        $response = $this->actingAs($user, 'sanctum')
+            ->postJson('/api/exports', $this->exportPayload());
+
+        $response->assertStatus(500)
+            ->assertJsonPath('success', false)
+            ->assertJsonPath('message', 'Export failed.');
+
+        // No internal detail may leak to the client.
+        $this->assertStringNotContainsString('disk full', $response->getContent());
+        $this->assertStringNotContainsString('/var/secret/path', $response->getContent());
+
+        // Nothing half-written is left on the private disk and no row is created.
+        $this->assertSame([], Storage::disk('local')->allFiles('exports'));
+        $this->assertDatabaseCount('export_requests', 0);
+    }
+
+    /**
+     * N7: malformed entries are rejected instead of throwing a 500.
+     */
+    public function test_export_rejects_malformed_data_entries(): void
+    {
+        $user = $this->makeUser();
+
+        $this->actingAs($user, 'sanctum')
+            ->postJson('/api/exports', ['format' => 'csv', 'data' => ['x']])
+            ->assertStatus(422)
+            ->assertJsonValidationErrors('data.0');
+
+        $this->assertDatabaseCount('export_requests', 0);
+    }
+
+    /**
+     * N7: nested arrays inside a row must be flattened, not crash implode() or
+     * htmlspecialchars() during CSV / PDF generation.
+     */
+    public function test_export_flattens_nested_values_instead_of_500(): void
+    {
+        $user = $this->makeUser();
+
+        $payload = [
+            'format' => 'csv',
+            'options' => [
+                'includeSkills' => true,
+                'includeEducation' => true,
+                'includeBio' => true,
+            ],
+            'data' => [[
+                'person' => [
+                    'firstName' => 'Nested',
+                    'lastName' => 'Values',
+                    'skills' => [['nested'], 'PHP'],
+                    'education' => ['bad', ['degree' => 'BSc', 'institution' => 'Uni']],
+                    'bio' => ['x' => 1],
+                ],
+            ]],
+        ];
+
+        $response = $this->actingAs($user, 'sanctum')
+            ->postJson('/api/exports', $payload)
+            ->assertOk();
+
+        $export = ExportRequest::findOrFail($response->json('id'));
+        $content = Storage::disk('local')->get($export->file_path);
+        $this->assertStringContainsString('Nested Values', $content);
+        $this->assertStringContainsString('PHP', $content);
+
+        // PDF path renders through Blade (htmlspecialchars) - must not 500 either.
+        $this->actingAs($user, 'sanctum')
+            ->postJson('/api/exports', array_merge($payload, ['format' => 'pdf']))
+            ->assertOk();
     }
 
     public function test_retired_connection_routes_are_not_registered(): void

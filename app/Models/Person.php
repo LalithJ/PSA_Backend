@@ -106,11 +106,6 @@ class Person extends Model
         return $this->hasMany(Recommendation::class, 'person_id');
     }
 
-    public function connections(): HasMany
-    {
-        return $this->hasMany(Connection::class, 'person_id');
-    }
-
     /**
      * Users who have spent credits to reveal this person's contact info.
      */

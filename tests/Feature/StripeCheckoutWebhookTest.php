@@ -28,9 +28,24 @@ class StripeCheckoutWebhookTest extends TestCase
     {
         parent::setUp();
 
-        foreach (['personal_access_tokens', 'user_profiles', 'search_history', 'topup_packages', 'subscription_plans', 'stripe_processed_events', 'users'] as $t) {
+        foreach (['personal_access_tokens', 'user_profiles', 'search_history', 'topup_packages', 'subscription_plans', 'stripe_processed_events', 'payment_unfulfilled_events', 'users'] as $t) {
             Schema::dropIfExists($t);
         }
+
+        Schema::create('payment_unfulfilled_events', function ($t) {
+            $t->id();
+            $t->string('provider', 32);
+            $t->string('event_id', 255);
+            $t->string('event_type', 64)->nullable();
+            $t->string('event_kind', 32);
+            $t->string('reference', 255)->nullable();
+            $t->json('metadata')->nullable();
+            $t->string('reason', 64);
+            $t->string('status', 16)->default('pending');
+            $t->timestamp('replayed_at')->nullable();
+            $t->timestamps();
+            $t->unique(['provider', 'event_id']);
+        });
 
         Schema::create('stripe_processed_events', function ($t) {
             $t->string('event_id')->primary();
@@ -136,8 +151,8 @@ class StripeCheckoutWebhookTest extends TestCase
 
         $now = now();
         $plans = [
-            ['slug' => 'starter', 'code' => 'starter', 'name' => 'Starter', 'reveal_monthly_credits' => 300, 'monthly_search_limit' => 1000, 'daily_search_limit' => 200, 'ai_gen_limit' => 100, 'max_results_per_query' => 30, 'price' => 19.00, 'annual_price' => 190.00, 'currency' => 'USD', 'stripe_monthly_price_id' => 'price_start_m', 'stripe_annual_price_id' => 'price_start_a', 'is_active' => true, 'payment_gateway_required' => true, 'created_at' => $now, 'updated_at' => $now],
-            ['slug' => 'pro', 'code' => 'pro', 'name' => 'Pro', 'reveal_monthly_credits' => 1000, 'monthly_search_limit' => 10000, 'daily_search_limit' => 800, 'ai_gen_limit' => 300, 'max_results_per_query' => 50, 'price' => 49.00, 'annual_price' => 490.00, 'currency' => 'USD', 'stripe_monthly_price_id' => 'price_pro_m', 'stripe_annual_price_id' => 'price_pro_a', 'is_active' => true, 'payment_gateway_required' => false, 'created_at' => $now, 'updated_at' => $now],
+            ['slug' => 'starter', 'code' => 'starter', 'name' => 'Starter', 'reveal_monthly_credits' => 300, 'monthly_search_limit' => 1000, 'daily_search_limit' => 200, 'ai_gen_limit' => 300, 'max_results_per_query' => 30, 'price' => 15.00, 'annual_price' => 0.00, 'currency' => 'USD', 'stripe_monthly_price_id' => 'price_start_m', 'stripe_annual_price_id' => 'price_start_a', 'is_active' => true, 'payment_gateway_required' => true, 'created_at' => $now, 'updated_at' => $now],
+            ['slug' => 'pro', 'code' => 'pro', 'name' => 'Pro', 'reveal_monthly_credits' => 1000, 'monthly_search_limit' => 10000, 'daily_search_limit' => 800, 'ai_gen_limit' => 1000, 'max_results_per_query' => 50, 'price' => 39.00, 'annual_price' => 0.00, 'currency' => 'USD', 'stripe_monthly_price_id' => 'price_pro_m', 'stripe_annual_price_id' => 'price_pro_a', 'is_active' => true, 'payment_gateway_required' => false, 'created_at' => $now, 'updated_at' => $now],
         ];
         foreach ($plans as $p) {
             SubscriptionPlan::create($p);
@@ -271,6 +286,62 @@ class StripeCheckoutWebhookTest extends TestCase
         $this->assertStringContainsString('/plans', $params['success_url']);
     }
 
+    /**
+     * M-A: subscription checkout must honour the *_subscription absolute
+     * overrides and must NOT be hijacked by the top-up absolute overrides.
+     */
+    public function test_subscription_checkout_uses_subscription_absolute_overrides_only(): void
+    {
+        $user = $this->makeUser();
+        $starter = SubscriptionPlan::where('slug', 'starter')->first();
+
+        Config::set('stripe.success_url_absolute', 'https://topup.example.com/success');
+        Config::set('stripe.cancel_url_absolute', 'https://topup.example.com/cancel');
+        Config::set('stripe.success_url_absolute_subscription', 'https://subs.example.com/success');
+        Config::set('stripe.cancel_url_absolute_subscription', 'https://subs.example.com/cancel');
+
+        $fake = $this->fakeStripeClient();
+        $service = new SubscriptionService($fake['client']);
+
+        $service->subscribe($user, $starter, 'monthly');
+
+        $params = $fake['captured'][0];
+        $this->assertSame('https://subs.example.com/success', $params['success_url']);
+        $this->assertSame('https://subs.example.com/cancel', $params['cancel_url']);
+    }
+
+    /**
+     * The reverse guard: top-up checkout keeps using the top-up overrides and
+     * is not affected by the subscription ones.
+     */
+    public function test_topup_checkout_uses_topup_absolute_overrides_only(): void
+    {
+        $user = $this->makeUser();
+        $package = TopupPackage::create([
+            'name' => 'Reveal 100',
+            'credits' => 100,
+            'wallet' => 'reveal',
+            'price' => 39.00,
+            'stripe_price_id' => 'price_reveal_100',
+            'payment_gateway_required' => true,
+            'is_active' => true,
+        ]);
+
+        Config::set('stripe.success_url_absolute', 'https://topup.example.com/success');
+        Config::set('stripe.cancel_url_absolute', 'https://topup.example.com/cancel');
+        Config::set('stripe.success_url_absolute_subscription', 'https://subs.example.com/success');
+        Config::set('stripe.cancel_url_absolute_subscription', 'https://subs.example.com/cancel');
+
+        $fake = $this->fakeStripeClient();
+        $service = new TopUpService($fake['client']);
+
+        $service->purchase($user->id, $package->id);
+
+        $params = $fake['captured'][0];
+        $this->assertSame('https://topup.example.com/success', $params['success_url']);
+        $this->assertSame('https://topup.example.com/cancel', $params['cancel_url']);
+    }
+
     public function test_subscription_gateway_plan_uses_annual_price_when_requested(): void
     {
         $user = $this->makeUser();
@@ -366,6 +437,335 @@ class StripeCheckoutWebhookTest extends TestCase
         ]);
     }
 
+    /**
+     * A top-up webhook whose package no longer exists must be acknowledged,
+     * credit nothing, and leave a warning in the log (no silent drop).
+     */
+    public function test_webhook_topup_with_missing_package_logs_a_warning_and_credits_nothing(): void
+    {
+        $user = $this->makeUser();
+        \Illuminate\Support\Facades\Log::spy();
+
+        $event = [
+            'id' => 'evt_test_missing_pkg',
+            'object' => 'event',
+            'type' => 'checkout.session.completed',
+            'data' => [
+                'object' => [
+                    'id' => 'cs_test_missing',
+                    'object' => 'checkout.session',
+                    'payment_status' => 'paid',
+                    'metadata' => [
+                        'user_id' => (string) $user->id,
+                        'package_id' => '999999',
+                    ],
+                ],
+            ],
+        ];
+
+        $signed = $this->signedPayload($event);
+        $this->postRaw('/api/stripe/webhook', $signed['payload'], $signed['header'])->assertOk();
+
+        $user->refresh();
+        $this->assertSame(0, $user->reveal_topup_credits);
+        $this->assertDatabaseCount('credit_transactions', 0);
+        \Illuminate\Support\Facades\Log::shouldHaveReceived('warning')->once();
+
+        // F6: the event is dead-lettered before the 200 so it can be replayed.
+        $this->assertDatabaseHas('payment_unfulfilled_events', [
+            'provider' => 'stripe',
+            'event_id' => 'evt_test_missing_pkg',
+            'event_kind' => 'topup',
+            'reason' => 'missing_package',
+            'status' => 'pending',
+            'reference' => 'cs_test_missing',
+        ]);
+    }
+
+    public function test_webhook_topup_with_missing_user_is_dead_lettered(): void
+    {
+        $user = $this->makeUser();
+        $package = TopupPackage::create([
+            'name' => 'Reveal 100',
+            'credits' => 100,
+            'wallet' => 'reveal',
+            'price' => 39.00,
+            'stripe_price_id' => 'price_reveal_100',
+            'payment_gateway_required' => true,
+            'is_active' => true,
+        ]);
+
+        $event = [
+            'id' => 'evt_test_missing_user',
+            'object' => 'event',
+            'type' => 'checkout.session.completed',
+            'data' => [
+                'object' => [
+                    'id' => 'cs_test_missing_user',
+                    'object' => 'checkout.session',
+                    'payment_status' => 'paid',
+                    'metadata' => [
+                        'package_id' => (string) $package->id,
+                    ],
+                ],
+            ],
+        ];
+
+        $signed = $this->signedPayload($event);
+        $this->postRaw('/api/stripe/webhook', $signed['payload'], $signed['header'])->assertOk();
+
+        $this->assertDatabaseHas('payment_unfulfilled_events', [
+            'provider' => 'stripe',
+            'event_id' => 'evt_test_missing_user',
+            'reason' => 'missing_user',
+        ]);
+        $this->assertDatabaseCount('credit_transactions', 0);
+    }
+
+    public function test_webhook_dead_letter_insert_failure_returns_500_and_releases_the_claim(): void
+    {
+        $user = $this->makeUser();
+
+        $this->app->instance(\App\Services\Payments\UnfulfilledPayments::class, new class extends \App\Services\Payments\UnfulfilledPayments {
+            public function record(string $provider, string $eventId, string $eventKind, array $data): bool
+            {
+                throw new \RuntimeException('dead-letter table unavailable');
+            }
+        });
+
+        $event = [
+            'id' => 'evt_test_deadletter_fail',
+            'object' => 'event',
+            'type' => 'checkout.session.completed',
+            'data' => [
+                'object' => [
+                    'id' => 'cs_test_dl_fail',
+                    'object' => 'checkout.session',
+                    'payment_status' => 'paid',
+                    'metadata' => [
+                        'user_id' => (string) $user->id,
+                        'package_id' => '999999',
+                    ],
+                ],
+            ],
+        ];
+
+        $signed = $this->signedPayload($event);
+        $this->postRaw('/api/stripe/webhook', $signed['payload'], $signed['header'])->assertStatus(500);
+
+        // The claim must be released so Stripe's retry can try again.
+        $this->assertDatabaseMissing('stripe_processed_events', ['event_id' => 'evt_test_deadletter_fail']);
+    }
+
+    public function test_webhook_topup_records_the_session_id_as_the_ledger_reference(): void
+    {
+        $user = $this->makeUser();
+        $package = TopupPackage::create([
+            'name' => 'Reveal 100',
+            'credits' => 100,
+            'wallet' => 'reveal',
+            'price' => 39.00,
+            'stripe_price_id' => 'price_reveal_100',
+            'payment_gateway_required' => true,
+            'is_active' => true,
+        ]);
+
+        $event = [
+            'id' => 'evt_test_ref',
+            'object' => 'event',
+            'type' => 'checkout.session.completed',
+            'data' => [
+                'object' => [
+                    'id' => 'cs_test_ref_123',
+                    'object' => 'checkout.session',
+                    'payment_status' => 'paid',
+                    'metadata' => [
+                        'user_id' => (string) $user->id,
+                        'package_id' => (string) $package->id,
+                    ],
+                ],
+            ],
+        ];
+
+        $signed = $this->signedPayload($event);
+        $this->postRaw('/api/stripe/webhook', $signed['payload'], $signed['header'])->assertOk();
+
+        $this->assertDatabaseHas('credit_transactions', [
+            'user_id' => $user->id,
+            'reference_id' => 'cs_test_ref_123',
+        ]);
+    }
+
+    public function test_unfulfilled_command_replays_a_stripe_topup_exactly_once(): void
+    {
+        $user = $this->makeUser();
+        $package = TopupPackage::create([
+            'name' => 'Reveal 100',
+            'credits' => 100,
+            'wallet' => 'reveal',
+            'price' => 39.00,
+            'payment_gateway_required' => true,
+            'is_active' => true,
+        ]);
+
+        \Illuminate\Support\Facades\DB::table('payment_unfulfilled_events')->insert([
+            'provider' => 'stripe',
+            'event_id' => 'evt_replay_1',
+            'event_type' => 'checkout.session.completed',
+            'event_kind' => 'topup',
+            'reference' => 'cs_replay_1',
+            'metadata' => json_encode(['package_id' => $package->id, 'user_id' => $user->id]),
+            'reason' => 'missing_package',
+            'status' => 'pending',
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        // Dry-run first: nothing changes.
+        $this->artisan('payments:unfulfilled', ['--replay' => 'stripe:evt_replay_1'])->assertSuccessful();
+        $this->assertSame(0, $user->fresh()->reveal_topup_credits);
+
+        $this->artisan('payments:unfulfilled', ['--replay' => 'stripe:evt_replay_1', '--confirm' => true])->assertSuccessful();
+        $this->assertSame(100, $user->fresh()->reveal_topup_credits);
+        $this->assertDatabaseHas('payment_unfulfilled_events', ['event_id' => 'evt_replay_1', 'status' => 'replayed']);
+        $this->assertDatabaseHas('credit_transactions', ['reference_id' => 'cs_replay_1']);
+
+        // Second replay is a no-op.
+        $this->artisan('payments:unfulfilled', ['--replay' => 'stripe:evt_replay_1', '--confirm' => true])->assertSuccessful();
+        $this->assertSame(100, $user->fresh()->reveal_topup_credits);
+    }
+
+    /**
+     * U6: the stripe replay path credits a top-up package only. A subscription
+     * dead-letter row must be refused clearly and left pending (never credit a
+     * top-up onto a plan event).
+     */
+    public function test_unfulfilled_command_refuses_to_replay_a_subscription_row_through_topup_replay(): void
+    {
+        $user = $this->makeUser();
+        $package = TopupPackage::create([
+            'name' => 'Reveal 100',
+            'credits' => 100,
+            'wallet' => 'reveal',
+            'price' => 39.00,
+            'payment_gateway_required' => true,
+            'is_active' => true,
+        ]);
+
+        \Illuminate\Support\Facades\DB::table('payment_unfulfilled_events')->insert([
+            'provider' => 'stripe',
+            'event_id' => 'evt_sub_replay_1',
+            'event_type' => 'checkout.session.completed',
+            'event_kind' => 'subscription',
+            'reference' => 'cs_sub_1',
+            'metadata' => json_encode(['package_id' => $package->id, 'user_id' => $user->id]),
+            'reason' => 'missing_plan',
+            'status' => 'pending',
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        $this->artisan('payments:unfulfilled', ['--replay' => 'stripe:evt_sub_replay_1', '--confirm' => true])
+            ->assertExitCode(1);
+
+        $this->assertSame(0, $user->fresh()->reveal_topup_credits, 'a subscription row must never credit a top-up');
+        $this->assertDatabaseHas('payment_unfulfilled_events', ['event_id' => 'evt_sub_replay_1', 'status' => 'pending']);
+    }
+
+    /**
+     * Two different Stripe events for the SAME session (e.g. completed +
+     * async_payment_succeeded) must credit only once: the session id is in the
+     * ledger, so the second delivery is a 200 no-op.
+     */
+    public function test_two_events_for_the_same_session_credit_only_once(): void
+    {
+        $user = $this->makeUser();
+        $package = $this->makeTopupPackage();
+
+        $first = $this->signedPayload($this->paidTopUpEvent($user, $package, 'evt_same_session_1'));
+        $this->postRaw('/api/stripe/webhook', $first['payload'], $first['header'])->assertOk();
+
+        $second = $this->signedPayload($this->paidTopUpEvent($user, $package, 'evt_same_session_2'));
+        $this->postRaw('/api/stripe/webhook', $second['payload'], $second['header'])->assertOk();
+
+        $this->assertSame(100, $user->fresh()->reveal_topup_credits, 'The same session must never credit twice.');
+        $this->assertSame(1, \Illuminate\Support\Facades\DB::table('credit_transactions')->where('reference_id', 'cs_test_123')->count());
+    }
+
+    /**
+     * A dead-letter row must keep the user id even when it only existed in
+     * client_reference_id.
+     */
+    public function test_missing_package_dead_letter_keeps_the_resolved_user_id(): void
+    {
+        $user = $this->makeUser();
+
+        $event = [
+            'id' => 'evt_test_client_ref',
+            'object' => 'event',
+            'type' => 'checkout.session.completed',
+            'data' => [
+                'object' => [
+                    'id' => 'cs_test_client_ref',
+                    'object' => 'checkout.session',
+                    'payment_status' => 'paid',
+                    'client_reference_id' => (string) $user->id,
+                    'metadata' => [
+                        'package_id' => '999999',
+                    ],
+                ],
+            ],
+        ];
+
+        $signed = $this->signedPayload($event);
+        $this->postRaw('/api/stripe/webhook', $signed['payload'], $signed['header'])->assertOk();
+
+        $row = \Illuminate\Support\Facades\DB::table('payment_unfulfilled_events')->where('event_id', 'evt_test_client_ref')->first();
+        $this->assertNotNull($row);
+        $meta = json_decode((string) $row->metadata, true);
+        $this->assertSame($user->id, $meta['user_id']);
+    }
+
+    public function test_unfulfilled_command_replays_a_missing_user_row_with_a_user_override(): void
+    {
+        $user = $this->makeUser();
+        $package = $this->makeTopupPackage();
+
+        \Illuminate\Support\Facades\DB::table('payment_unfulfilled_events')->insert([
+            'provider' => 'stripe',
+            'event_id' => 'evt_replay_user',
+            'event_type' => 'checkout.session.completed',
+            'event_kind' => 'topup',
+            'reference' => 'cs_replay_user',
+            'metadata' => json_encode(['package_id' => $package->id, 'user_id' => null]),
+            'reason' => 'missing_user',
+            'status' => 'pending',
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        // Nonexistent override: fails cleanly and leaves the row pending.
+        $this->artisan('payments:unfulfilled', [
+            '--replay' => 'stripe:evt_replay_user',
+            '--confirm' => true,
+            '--user' => '999999',
+        ])->assertFailed();
+
+        $this->assertDatabaseHas('payment_unfulfilled_events', ['event_id' => 'evt_replay_user', 'status' => 'pending']);
+        $this->assertSame(0, $user->fresh()->reveal_topup_credits);
+
+        // Valid override: credits once.
+        $this->artisan('payments:unfulfilled', [
+            '--replay' => 'stripe:evt_replay_user',
+            '--confirm' => true,
+            '--user' => (string) $user->id,
+        ])->assertSuccessful();
+
+        $this->assertSame(100, $user->fresh()->reveal_topup_credits);
+        $this->assertDatabaseHas('payment_unfulfilled_events', ['event_id' => 'evt_replay_user', 'status' => 'replayed']);
+        $this->assertDatabaseHas('credit_transactions', ['reference_id' => 'cs_replay_user']);
+    }
+
     public function test_webhook_subscription_completed_assigns_plan(): void
     {
         $user = $this->makeUser();
@@ -397,7 +797,71 @@ class StripeCheckoutWebhookTest extends TestCase
         $user->refresh();
         $this->assertSame($starter->id, $user->subscription_plan_id);
         $this->assertSame(300, $user->reveal_monthly_credits);
-        $this->assertSame(100, $user->ai_gen_monthly_credits);
+        $this->assertSame(300, $user->ai_gen_monthly_credits);
+    }
+
+    public function test_webhook_subscription_with_missing_plan_is_dead_lettered(): void
+    {
+        $user = $this->makeUser();
+
+        $event = [
+            'id' => 'evt_test_sub_missing_plan',
+            'object' => 'event',
+            'type' => 'checkout.session.completed',
+            'data' => [
+                'object' => [
+                    'id' => 'cs_test_sub_missing_plan',
+                    'object' => 'checkout.session',
+                    'payment_status' => 'paid',
+                    'metadata' => [
+                        'user_id' => (string) $user->id,
+                        'plan_id' => '999999',
+                    ],
+                ],
+            ],
+        ];
+
+        $signed = $this->signedPayload($event);
+        $this->postRaw('/api/stripe/webhook', $signed['payload'], $signed['header'])->assertOk();
+
+        $this->assertDatabaseHas('payment_unfulfilled_events', [
+            'provider' => 'stripe',
+            'event_id' => 'evt_test_sub_missing_plan',
+            'event_kind' => 'subscription',
+            'reason' => 'missing_plan',
+            'status' => 'pending',
+        ]);
+    }
+
+    public function test_webhook_subscription_with_missing_user_is_dead_lettered(): void
+    {
+        $starter = SubscriptionPlan::where('slug', 'starter')->first();
+
+        $event = [
+            'id' => 'evt_test_sub_missing_user',
+            'object' => 'event',
+            'type' => 'checkout.session.completed',
+            'data' => [
+                'object' => [
+                    'id' => 'cs_test_sub_missing_user',
+                    'object' => 'checkout.session',
+                    'payment_status' => 'paid',
+                    'metadata' => [
+                        'plan_id' => (string) $starter->id,
+                    ],
+                ],
+            ],
+        ];
+
+        $signed = $this->signedPayload($event);
+        $this->postRaw('/api/stripe/webhook', $signed['payload'], $signed['header'])->assertOk();
+
+        $this->assertDatabaseHas('payment_unfulfilled_events', [
+            'provider' => 'stripe',
+            'event_id' => 'evt_test_sub_missing_user',
+            'event_kind' => 'subscription',
+            'reason' => 'missing_user',
+        ]);
     }
 
     public function test_webhook_invalid_signature_returns_400(): void
@@ -511,13 +975,13 @@ class StripeCheckoutWebhookTest extends TestCase
             {
             }
 
-            public function applyTopUp(int $userId, TopupPackage $package): void
+            public function applyTopUp(int $userId, TopupPackage $package, ?string $referenceId = null): bool
             {
                 if ($this->fail) {
                     throw new \RuntimeException('transient failure');
                 }
 
-                parent::applyTopUp($userId, $package);
+                return parent::applyTopUp($userId, $package, $referenceId);
             }
         };
 

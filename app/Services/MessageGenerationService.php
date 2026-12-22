@@ -70,7 +70,11 @@ class MessageGenerationService
         try {
             $result = $this->provider->generate($system, $prompt);
         } catch (\Throwable $e) {
-            throw new RuntimeException('Message generation failed: ' . $e->getMessage(), 0, $e);
+            // Keep the upstream detail (status/body) in the log only; the client
+            // gets a generic message (N4).
+            report($e);
+
+            throw new RuntimeException('Message generation failed.', 0, $e);
         }
 
         // 4. Atomically charge credits + persist the message.

@@ -32,7 +32,7 @@ class DualCreditSystemTest extends TestCase
     {
         parent::setUp();
 
-        foreach (['education', 'experience', 'generated_messages', 'revealed_contacts', 'my_contacts', 'credit_transactions', 'personal_access_tokens', 'people', 'users'] as $table) {
+        foreach (['education', 'experience', 'generated_messages', 'email_scraper_jobs', 'credit_holds', 'revealed_contacts', 'my_contacts', 'credit_transactions', 'personal_access_tokens', 'people', 'users'] as $table) {
             Schema::dropIfExists($table);
         }
 
@@ -46,6 +46,7 @@ class DualCreditSystemTest extends TestCase
             $t->integer('ai_gen_monthly_credits')->default(0);    // AI-gen wallet
             $t->integer('ai_gen_topup_credits')->default(0);
             $t->timestamp('ai_gen_last_reset_at')->nullable();
+            $t->timestamp('subscription_expires_at')->nullable();
             $t->timestamps();
         });
 
@@ -93,6 +94,42 @@ class DualCreditSystemTest extends TestCase
             $t->string('type');
             $t->string('description')->nullable();
             $t->string('reference_id')->nullable();
+            $t->timestamps();
+        });
+
+        Schema::create('email_scraper_jobs', function ($t) {
+            $t->id();
+            $t->char('job_uuid', 36);
+            $t->unsignedBigInteger('user_id');
+            $t->string('status')->default('pending');
+            $t->integer('progress')->default(0);
+            $t->text('error_message')->nullable();
+            $t->json('search_params')->nullable();
+            $t->string('search_type')->default('contact_enrichment');
+            $t->string('match_type');
+            $t->timestamp('started_at')->nullable();
+            $t->timestamp('completed_at')->nullable();
+            $t->timestamp('created_at')->nullable();
+            $t->timestamp('updated_at')->nullable();
+            $t->unique('job_uuid');
+        });
+
+        Schema::create('credit_holds', function ($t) {
+            $t->id();
+            $t->foreignId('user_id')->constrained()->onDelete('cascade');
+            $t->string('wallet', 16)->default('reveal');
+            $t->enum('source', ['monthly', 'topup']);
+            $t->integer('amount');
+            $t->enum('status', ['held', 'captured', 'released'])->default('held');
+            $t->string('holdable_type')->nullable();
+            $t->unsignedBigInteger('holdable_id')->nullable();
+            $t->string('reference_id')->nullable();
+            $t->string('description')->nullable();
+            $t->unsignedBigInteger('credit_transaction_id')->nullable();
+            $t->unsignedBigInteger('release_transaction_id')->nullable();
+            $t->timestamp('expires_at')->nullable();
+            $t->timestamp('captured_at')->nullable();
+            $t->timestamp('released_at')->nullable();
             $t->timestamps();
         });
 
@@ -208,6 +245,31 @@ class DualCreditSystemTest extends TestCase
             'personalization_mode' => 'manual',
             'context' => ['current_position' => true],
         ];
+    }
+
+    /**
+     * Expiry gate: an expired subscription blocks reveal and AI generation.
+     */
+    public function test_expired_subscription_blocks_reveal_and_ai_generation(): void
+    {
+        $user = $this->makeUser(monthly: 5, topup: 3, aiMonthly: 100);
+        $person = $this->makePerson();
+        $user->update(['subscription_expires_at' => now()->subDays(5)]);
+        $headers = $this->authHeaders($user);
+
+        $this->postJson("/api/people/{$person->id}/reveal", ['type' => 'email'], $headers)
+            ->assertStatus(403)
+            ->assertJsonPath('code', 'subscription_expired');
+
+        $this->postJson("/api/people/{$person->id}/generate-message", $this->genPayload(), $headers)
+            ->assertStatus(403)
+            ->assertJsonPath('code', 'subscription_expired');
+
+        $user->refresh();
+        $this->assertSame(5, $user->reveal_monthly_credits, 'No reveal credit may be charged when expired.');
+        $this->assertSame(100, $user->ai_gen_monthly_credits, 'No AI credit may be charged when expired.');
+        $this->assertDatabaseCount('revealed_contacts', 0);
+        $this->assertDatabaseCount('generated_messages', 0);
     }
 
     // ---- reveal credit system ----------------------------------------------

@@ -18,6 +18,9 @@ class StripeConfigDefaultsTest extends TestCase
         // Absolute override keys referenced by TopUpService / SubscriptionService.
         $this->assertArrayHasKey('success_url_absolute', $config);
         $this->assertArrayHasKey('cancel_url_absolute', $config);
+        // M-A: subscription checkout must use its own absolute overrides, not the top-up ones.
+        $this->assertArrayHasKey('success_url_absolute_subscription', $config);
+        $this->assertArrayHasKey('cancel_url_absolute_subscription', $config);
 
         $this->assertNotEmpty($config['base_url']);
     }

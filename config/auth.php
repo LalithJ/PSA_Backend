@@ -94,7 +94,8 @@ return [
         'users' => [
             'provider' => 'users',
             'table' => env('AUTH_PASSWORD_RESET_TOKEN_TABLE', 'password_reset_tokens'),
-            'expire' => 60,
+            // Long-lived set-password links for JVZoo buyers (days, not minutes).
+            'expire' => (int) env('SET_PASSWORD_TOKEN_EXPIRE_MINUTES', 4320),
             'throttle' => 60,
         ],
     ],
@@ -111,5 +112,24 @@ return [
     */
 
     'password_timeout' => env('AUTH_PASSWORD_TIMEOUT', 10800),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Public registration + plan changes
+    |--------------------------------------------------------------------------
+    |
+    | Accounts are onboarded through the JVZoo IPN, so public self-registration
+    | is CLOSED by default (REGISTRATION_ENABLED=true only for local/dev). Plan
+    | changes are handled by the IPN too; PUT /api/user/subscription is limited
+    | to the e-mail addresses listed in ADMIN_EMAILS.
+    |
+    */
+
+    'registration_enabled' => (bool) env('REGISTRATION_ENABLED', false),
+
+    'admin_emails' => array_values(array_filter(array_map(
+        'trim',
+        explode(',', (string) env('ADMIN_EMAILS', ''))
+    ))),
 
 ];

@@ -23,3 +23,8 @@ Homestead.json
 Homestead.yaml
 Thumbs.db
 .env.bak* 
+
+# local database dumps / local test env (never commit credentials or data dumps)
+/backups/
+.env.testing
+

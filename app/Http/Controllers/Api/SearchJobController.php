@@ -74,7 +74,7 @@ class SearchJobController extends Controller
                 'resultCount' => $j->result_count,
                 'currentMessage' => $j->current_message,
                 'provider' => $j->current_provider,
-                'providerReference' => $j->attempts->first()?->provider_reference,
+                'providerReference' => $j->attempts->sortByDesc('sequence')->first()?->provider_reference,
                 'createdAt' => optional($j->created_at)->toIso8601String(),
                 'startedAt' => optional($j->started_at)->toIso8601String(),
                 'completedAt' => optional($j->completed_at)->toIso8601String(),
@@ -98,7 +98,7 @@ class SearchJobController extends Controller
         }
 
         // owner or subscriber may read; no cross-user leak
-        $isOwner = $job->user_id === $user->id;
+        $isOwner = (int) $job->user_id === (int) $user->id;
         $isSubscriber = SearchJobSubscriber::query()
             ->where('search_job_uuid', $job->uuid)
             ->where('user_id', $user->id)
@@ -126,7 +126,7 @@ class SearchJobController extends Controller
             }
         }
 
-        $latestAttempt = $job->attempts->first();
+        $latestAttempt = $job->attempts->sortByDesc('sequence')->first();
 
         return response()->json([
             'searchJobUuid' => $job->uuid,

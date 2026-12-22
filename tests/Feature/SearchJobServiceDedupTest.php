@@ -226,8 +226,25 @@ class SearchJobServiceDedupTest extends TestCase
 
         $this->assertTrue($res['reused'], 'terminal match must be reused');
         $this->assertSame($prior->uuid, $res['jobUuid'], 'the existing job uuid is returned');
+        $this->assertSame(SearchJob::STATUS_NO_RESULTS, $res['status'] ?? null, 'the reused job status is returned');
         $this->assertSame($before, SearchJob::count(), 'NO new job row is created');
         $this->assertSame(0, $calls, 'provider start() must NOT be called for a reused query');
+    }
+
+    /** (1b) Reuse by the OWNER must not insert a redundant subscriber row (N6). */
+    public function test_owner_reuse_does_not_create_a_subscriber_row(): void
+    {
+        $owner = $this->makeUser('owner3@example.com');
+
+        $prior = $this->makeTerminalJob($owner, $this->fingerprintOf('wasim'), SearchJob::STATUS_SUCCEEDED);
+
+        $calls = 0;
+        $service = new SearchJobService($this->spyProvider($calls));
+        $res = $service->findOrCreate($owner, ['name' => 'wasim']);
+
+        $this->assertTrue($res['reused']);
+        $this->assertSame($prior->uuid, $res['jobUuid']);
+        $this->assertSame(0, \App\Models\SearchJobSubscriber::count(), 'the owner must not be added as a subscriber');
     }
 
     /** (2) Also reused when the prior terminal job succeeded / failed / timed_out. */

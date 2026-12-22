@@ -24,6 +24,12 @@ class User extends Authenticatable
         'ai_gen_topup_credits',
         'subscription_plan_id',
         'subscription_expires_at',
+        'suspended_at',
+        'subscription_source',
+        'subscription_product_id',
+        'subscription_price_paid',
+        'subscription_currency',
+        'jvzoo_bill_event_key',
         'last_credit_reset_at',
         'ai_gen_last_reset_at',
     ];
@@ -31,12 +37,16 @@ class User extends Authenticatable
     protected $hidden = [
         'password',
         'remember_token',
+        // Raw JVZoo amount — the API exposes the configured product price instead.
+        'subscription_price_paid',
     ];
 
     protected $casts = [
         'email_verified_at' => 'datetime',
         'password' => 'hashed',
         'subscription_expires_at' => 'datetime',
+        'suspended_at' => 'datetime',
+        'subscription_price_paid' => 'decimal:2',
         'last_credit_reset_at' => 'datetime',
         'ai_gen_last_reset_at' => 'datetime',
     ];
@@ -102,6 +112,16 @@ class User extends Authenticatable
     /**
      * AI generation credit system transactions (ai_gen_monthly_credit, ai_gen_topup_credit, ai_gen_credit_deduction, ai_gen_credit_refund).
      */
+    /**
+     * True when this account is listed in ADMIN_EMAILS (no role column exists).
+     */
+    public function isAdmin(): bool
+    {
+        $admins = array_map('strtolower', (array) config('auth.admin_emails', []));
+
+        return in_array(strtolower((string) $this->email), $admins, true);
+    }
+
     public function aiGenCreditTransactions(): HasMany
     {
         return $this->hasMany(CreditTransaction::class, 'user_id')

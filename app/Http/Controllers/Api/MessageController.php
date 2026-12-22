@@ -115,21 +115,20 @@ class MessageController extends Controller
                 $mode,
                 $selectedContext,
             );
-        } catch (RuntimeException $e) {
+        } catch (\App\Exceptions\InsufficientAiGenCreditsException $e) {
             // Insufficient AI gen credits -> 403 with the existing response structure.
-            if (str_contains($e->getMessage(), 'Insufficient AI generation credits.')) {
-                return response()->json([
-                    'message' => 'Insufficient AI generation credits. Please top up.',
-                    'system' => 'ai_gen',
-                    'required' => AiGenCreditService::GENERATION_COST,
-                    'current' => $this->credits->availableCredits($user->id),
-                ], 403);
-            }
-
+            return response()->json([
+                'message' => 'Insufficient AI generation credits. Please top up.',
+                'system' => 'ai_gen',
+                'required' => AiGenCreditService::GENERATION_COST,
+                'current' => $this->credits->availableCredits($user->id),
+            ], 403);
+        } catch (RuntimeException $e) {
             // Failed generation (provider error, invalid response, ...) -> 422, no credit consumed.
+            // Never echo the upstream error body to the client (N4).
             return response()->json([
                 'message' => 'Message generation failed.',
-                'error' => $e->getMessage(),
+                'error' => 'Message generation failed.',
             ], 422);
         }
 
@@ -154,6 +153,7 @@ class MessageController extends Controller
         $messages = GeneratedMessage::where('user_id', $user->id)
             ->with('contact:id,first_name,last_name,company,position')
             ->orderByDesc('created_at')
+            ->limit(500)
             ->get();
 
         return response()->json([
@@ -184,6 +184,7 @@ class MessageController extends Controller
         $messages = GeneratedMessage::where('user_id', $user->id)
             ->where('contact_id', $contact->id)
             ->orderByDesc('created_at')
+            ->limit(500)
             ->get();
 
         return response()->json([
@@ -197,7 +198,7 @@ class MessageController extends Controller
      */
     public function show(Request $request, GeneratedMessage $generatedMessage): JsonResponse
     {
-        if ($generatedMessage->user_id !== $request->user()->id) {
+        if ((int) $generatedMessage->user_id !== (int) $request->user()->id) {
             abort(403, 'Unauthorized.');
         }
 
@@ -209,7 +210,7 @@ class MessageController extends Controller
      */
     public function update(Request $request, GeneratedMessage $generatedMessage): JsonResponse
     {
-        if ($generatedMessage->user_id !== $request->user()->id) {
+        if ((int) $generatedMessage->user_id !== (int) $request->user()->id) {
             abort(403, 'Unauthorized.');
         }
 

@@ -39,6 +39,7 @@ class SearchLimitFeatureTest extends TestCase
             $t->integer('reveal_topup_credits')->default(0);
             $t->integer('ai_gen_monthly_credits')->default(0);
             $t->integer('ai_gen_topup_credits')->default(0);
+            $t->timestamp('subscription_expires_at')->nullable();
             $t->timestamps();
         });
 
@@ -203,9 +204,9 @@ class SearchLimitFeatureTest extends TestCase
         // Seed the plans.
         $now = now();
         $plans = [
-            ['slug' => 'starter', 'name' => 'Starter', 'reveal_monthly_credits' => 300, 'monthly_search_limit' => 1000, 'daily_search_limit' => 200, 'ai_gen_limit' => 100, 'max_results_per_query' => 30, 'price' => 19.00],
-            ['slug' => 'pro', 'name' => 'Pro', 'reveal_monthly_credits' => 1000, 'monthly_search_limit' => 10000, 'daily_search_limit' => 800, 'ai_gen_limit' => 300, 'max_results_per_query' => 50, 'price' => 49.00],
-            ['slug' => 'enterprise', 'name' => 'Enterprise', 'reveal_monthly_credits' => 5000, 'monthly_search_limit' => 50000, 'daily_search_limit' => 2400, 'ai_gen_limit' => 1000, 'max_results_per_query' => 70, 'price' => 99.00],
+            ['slug' => 'starter', 'name' => 'Starter', 'reveal_monthly_credits' => 300, 'monthly_search_limit' => 1000, 'daily_search_limit' => 200, 'ai_gen_limit' => 300, 'max_results_per_query' => 30, 'price' => 15.00],
+            ['slug' => 'pro', 'name' => 'Pro', 'reveal_monthly_credits' => 1000, 'monthly_search_limit' => 10000, 'daily_search_limit' => 800, 'ai_gen_limit' => 1000, 'max_results_per_query' => 50, 'price' => 39.00],
+            ['slug' => 'enterprise', 'name' => 'Enterprise', 'reveal_monthly_credits' => 5000, 'monthly_search_limit' => 50000, 'daily_search_limit' => 2400, 'ai_gen_limit' => 1000, 'max_results_per_query' => 70, 'price' => 79.00],
         ];
         foreach ($plans as $p) {
             $p['is_active'] = true;
@@ -304,6 +305,119 @@ class SearchLimitFeatureTest extends TestCase
             ->assertOk()
             ->assertJsonCount(10, 'results')
             ->assertJsonPath('meta.total', 10);
+    }
+
+    /**
+     * Expiry gate: an expired subscription blocks search, while read-only
+     * endpoints (credits, plans) keep working so the SPA can show renewal.
+     */
+    public function test_expired_subscription_blocks_search_but_not_credits_or_plans(): void
+    {
+        $user = $this->userOn('starter');
+        $user->update(['subscription_expires_at' => now()->subDays(5)]);
+        $this->seedPeople(2);
+
+        $this->search($user)
+            ->assertStatus(403)
+            ->assertJsonPath('code', 'subscription_expired');
+
+        $this->actingAs($user, 'sanctum')->getJson('/api/user/credits')->assertOk();
+        $this->actingAs($user, 'sanctum')->getJson('/api/plans')->assertOk();
+    }
+
+    /**
+     * Grace days from the product config extend access past the expiry date.
+     */
+    public function test_expired_subscription_respects_grace_days_from_product_config(): void
+    {
+        $user = $this->userOn('starter');
+        $user->update(['subscription_expires_at' => now()->subDay()]);
+        $this->seedPeople(2);
+
+        config(['jvzoo.products' => [
+            'TEST-STARTER' => ['plan' => 'starter', 'initial_days' => 7, 'renewal_days' => 30, 'grace_days' => 3],
+        ]]);
+
+        $this->search($user)->assertOk();
+    }
+
+    /**
+     * NULL expiry means "no expiry" (legacy accounts) and is never blocked.
+     */
+    public function test_null_expiry_is_never_blocked(): void
+    {
+        $user = $this->userOn('starter');
+        $this->seedPeople(2);
+
+        $this->assertNull($user->fresh()->subscription_expires_at);
+        $this->search($user)->assertOk();
+    }
+
+    /**
+     * F1: invalid UTF-8 bytes in name/title must not crash the endpoint.
+     * preg_split('/.../u', ...) returns false on invalid UTF-8, and foreach
+     * over false raised an ErrorException -> 500.
+     */
+    public function test_invalid_utf8_search_input_does_not_500(): void
+    {
+        $user = $this->userOn('starter');
+        $this->seedPeople(2);
+
+        $headers = $this->authHeaders($user);
+
+        // Form-encoded (raw bytes) - the JSON body path would refuse to encode.
+        $this->withHeaders($headers)
+            ->post('/api/people/search', ['name' => "\xFF\xFE", 'allowAdvanceSearch' => false])
+            ->assertOk();
+
+        $this->withHeaders($headers)
+            ->post('/api/people/search', ['title' => "\xFF\xFE", 'company' => 'Acme', 'allowAdvanceSearch' => false])
+            ->assertOk();
+    }
+
+    /**
+     * N5: LIKE wildcards in user input must be escaped. Before the fix a
+     * search for '%' matched every person locally.
+     */
+    public function test_wildcard_characters_are_escaped_in_local_search(): void
+    {
+        $user = $this->userOn('starter');
+        $this->seedPeople(5);
+
+        $this->search($user, ['company' => '', 'name' => '%'])
+            ->assertOk()
+            ->assertJsonPath('type', 'no_results');
+
+        $this->search($user, ['company' => '', 'name' => '_'])
+            ->assertOk()
+            ->assertJsonPath('type', 'no_results');
+
+        // A literal '%' inside a real name still matches.
+        Person::create([
+            'id' => 'person-percent',
+            'first_name' => '100%',
+            'last_name' => 'Real',
+            'company' => 'Acme Ltd',
+        ]);
+
+        $this->search($user, ['company' => '', 'name' => '100%'])
+            ->assertOk()
+            ->assertJsonPath('type', 'local_search')
+            ->assertJsonCount(1, 'results');
+    }
+
+    /**
+     * N5: repeated spaces must not create empty LIKE terms (LIKE '%%').
+     */
+    public function test_multiple_spaces_in_name_do_not_produce_empty_terms(): void
+    {
+        $user = $this->userOn('starter');
+        $this->seedPeople(3);
+
+        $this->search($user, ['company' => '', 'name' => 'Person1  Test'])
+            ->assertOk()
+            ->assertJsonPath('type', 'local_search')
+            ->assertJsonCount(1, 'results');
     }
 
     public function test_uk_location_alias_matches_country_without_matching_city_substrings(): void

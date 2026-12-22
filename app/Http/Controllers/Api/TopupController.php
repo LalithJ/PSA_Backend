@@ -50,6 +50,14 @@ class TopupController extends Controller
 
         try {
             $result = $this->service->purchase($user->id, (int) $validated['package_id']);
+        } catch (\InvalidArgumentException $e) {
+            // Misconfigured package (unknown wallet) - a server-side data error
+            // (F3). Log it, but answer 422 instead of leaking a 500.
+            report($e);
+
+            return response()->json([
+                'message' => 'This top-up package is not available.',
+            ], 422);
         } catch (RuntimeException $e) {
             return response()->json([
                 'message' => $e->getMessage(),

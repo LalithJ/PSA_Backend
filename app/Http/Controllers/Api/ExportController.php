@@ -31,6 +31,7 @@ class ExportController extends Controller
     {
         $exports = ExportRequest::where('user_id', $request->user()->id)
             ->orderByDesc('created_at')
+            ->limit(500)
             ->get()
             ->map(fn (ExportRequest $export) => [
                 'id' => $export->id,
@@ -53,9 +54,11 @@ class ExportController extends Controller
         $request->merge(['format' => strtolower((string) $request->input('format', 'csv'))]);
 
         $validated = $request->validate([
-            'data' => 'required|array|min:1',
+            'data' => 'required|array|min:1|max:5000',
+            'data.*' => 'array',
             'format' => 'nullable|in:csv,pdf,excel',
             'options' => 'nullable|array',
+            'options.*' => 'boolean',
         ]);
 
         // 1. Capture Inputs
@@ -66,41 +69,47 @@ class ExportController extends Controller
         // 2. Filter Data based on "Include in File" checkboxes
         $reportData = collect($data)->map(function ($item) use ($options) {
             // Support both nested 'person' key and flat structure
-            $person = $item['person'] ?? $item;
+            $person = (is_array($item) && is_array($item['person'] ?? null))
+                ? $item['person']
+                : (is_array($item) ? $item : []);
 
             $row = [];
 
             // Always include Full Name
-            $row['Full Name'] = ($person['firstName'] ?? '') . ' ' . ($person['lastName'] ?? '');
+            $row['Full Name'] = $this->stringify($person['firstName'] ?? '') . ' ' . $this->stringify($person['lastName'] ?? '');
 
             if (!empty($options['includeContactInfo'])) {
-                $row['Email'] = $person['email'] ?? 'N/A';
-                $row['Phone'] = $person['phone'] ?? 'N/A';
+                $row['Email'] = $this->stringify($person['email'] ?? 'N/A');
+                $row['Phone'] = $this->stringify($person['phone'] ?? 'N/A');
             }
 
             if (!empty($options['includeExperience'])) {
-                $row['Current Company'] = $person['company'] ?? 'N/A';
-                $row['Job Title'] = $person['position'] ?? 'N/A';
+                $row['Current Company'] = $this->stringify($person['company'] ?? 'N/A');
+                $row['Job Title'] = $this->stringify($person['position'] ?? 'N/A');
             }
 
             if (!empty($options['includeEducation'])) {
                 $eduData = $person['education'] ?? [];
                 $row['Education'] = is_array($eduData)
-                    ? collect($eduData)->map(fn($e) => ($e['degree'] ?? '') . ' at ' . ($e['institution'] ?? ''))->implode('; ')
+                    ? collect($eduData)->map(fn($e) => is_array($e)
+                        ? $this->stringify($e['degree'] ?? '') . ' at ' . $this->stringify($e['institution'] ?? '')
+                        : $this->stringify($e))->implode('; ')
                     : 'N/A';
             }
 
             if (!empty($options['includeSkills'])) {
                 $skills = $person['skills'] ?? [];
-                $row['Skills'] = is_array($skills) ? implode(', ', $skills) : $skills;
+                $row['Skills'] = is_array($skills)
+                    ? implode(', ', array_map(fn($s) => $this->stringify($s), $skills))
+                    : $this->stringify($skills);
             }
 
             if (!empty($options['includeSocialProfiles'])) {
-                $row['LinkedIn'] = $person['linkedinUrl'] ?? 'N/A';
+                $row['LinkedIn'] = $this->stringify($person['linkedinUrl'] ?? 'N/A');
             }
 
             if (!empty($options['includeBio'])) {
-                $row['Biography'] = $person['bio'] ?? 'N/A';
+                $row['Biography'] = $this->stringify($person['bio'] ?? 'N/A');
             }
 
             return $row;
@@ -148,11 +157,43 @@ class ExportController extends Controller
         } catch (\Exception $e) {
             Log::error('Export Error: ' . $e->getMessage());
 
+            // Never leave a half-written file behind on the private disk.
+            if (isset($filePath)) {
+                Storage::disk(self::DISK)->delete($filePath);
+            }
+
             return response()->json([
                 'success' => false,
-                'message' => 'Export failed: ' . $e->getMessage(),
+                'message' => 'Export failed.',
             ], 500);
         }
+    }
+
+    /**
+     * Flatten any cell value to a string so implode()/htmlspecialchars()/Excel
+     * never receive an array or object (N7).
+     */
+    private function stringify($value): string
+    {
+        if ($value === null) {
+            return '';
+        }
+
+        if (is_string($value)) {
+            return $value;
+        }
+
+        if (is_bool($value)) {
+            return $value ? 'true' : 'false';
+        }
+
+        if (is_scalar($value)) {
+            return (string) $value;
+        }
+
+        $encoded = json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+
+        return $encoded === false ? '' : $encoded;
     }
 
     private function sanitizeSpreadsheetCell($value)

@@ -37,6 +37,10 @@ class TopupPackage extends Model
      */
     public function transactionType(): string
     {
-        return $this->wallet === 'ai_gen' ? 'ai_gen_topup_credit' : 'reveal_topup_credit';
+        return match ($this->wallet) {
+            'ai_gen' => 'ai_gen_topup_credit',
+            'reveal' => 'reveal_topup_credit',
+            default => throw new \InvalidArgumentException("Unknown top-up wallet: {$this->wallet}"),
+        };
     }
 }

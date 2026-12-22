@@ -25,3 +25,12 @@ if (file_exists(base_path('app/Models/SearchJob.php'))) {
 
 // Exports contain PII and expire after 7 days (ExportController::EXPIRY_DAYS).
 Schedule::command('exports:prune')->daily();
+
+// Reveal credit holds (two-phase reveal): capture holds whose enrichment job
+// completed, release holds for failed / timed-out / empty jobs. This is the
+// server-side backstop that works with no browser open (closed tab, AI
+// campaigns); the SPA finalize call remains the fast path.
+Schedule::command('email-scraper:reconcile')
+    ->everyMinute()
+    ->withoutOverlapping()
+;

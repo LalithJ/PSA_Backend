@@ -140,30 +140,52 @@ class TopUpService
      * Concurrency-safe (locks the user row). Used directly by the non-payment
      * fallback and will be called from the Stripe webhook.
      */
-    public function applyTopUp(int $userId, TopupPackage $package): void
+    public function applyTopUp(int $userId, TopupPackage $package, ?string $referenceId = null): bool
     {
-        DB::transaction(function () use ($userId, $package) {
+        return DB::transaction(function () use ($userId, $package, $referenceId) {
             $user = User::where('id', $userId)->lockForUpdate()->first();
 
             if (!$user) {
                 throw new RuntimeException('User not found.');
             }
 
+            // Idempotency for a caller-supplied reference (the Stripe session id):
+            // if this user's ledger already has that reference, do not credit
+            // again. Runs under the user row lock, so two concurrent deliveries
+            // for the same session serialise and only one credits.
+            // Only when a reference is passed: direct purchases pass null and
+            // fall back to reference_id = package id (shared across users), so
+            // checking that would wrongly block repeat purchases.
+            if ($referenceId !== null && $referenceId !== '') {
+                $alreadyCredited = CreditTransaction::where('user_id', $user->id)
+                    ->where('reference_id', $referenceId)
+                    ->exists();
+
+                if ($alreadyCredited) {
+                    return false;
+                }
+            }
+
             $amount = $package->credits;
 
-            if ($package->wallet === 'ai_gen') {
-                $user->increment('ai_gen_topup_credits', $amount);
-            } else {
-                $user->increment('reveal_topup_credits', $amount);
-            }
+            // Fail loudly on an unknown wallet instead of silently crediting reveal (N9).
+            match ($package->wallet) {
+                'ai_gen' => $user->increment('ai_gen_topup_credits', $amount),
+                'reveal' => $user->increment('reveal_topup_credits', $amount),
+                default => throw new \InvalidArgumentException("Unknown top-up wallet: {$package->wallet}"),
+            };
 
             CreditTransaction::create([
                 'user_id' => $user->id,
                 'amount' => $amount,
                 'type' => $package->transactionType(),
                 'description' => "Top-up: {$package->name}",
-                'reference_id' => (string) $package->id,
+                // Default unchanged (package id); the Stripe webhook passes the
+                // session id so a replay can check the ledger for double-credit.
+                'reference_id' => $referenceId ?? (string) $package->id,
             ]);
+
+            return true;
         });
     }
 

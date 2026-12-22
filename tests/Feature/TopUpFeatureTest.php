@@ -38,6 +38,7 @@ class TopUpFeatureTest extends TestCase
             $t->integer('ai_gen_monthly_credits')->default(0);
             $t->integer('ai_gen_topup_credits')->default(0);
             $t->timestamp('ai_gen_last_reset_at')->nullable();
+            $t->timestamp('subscription_expires_at')->nullable();
             $t->timestamps();
         });
 
@@ -109,6 +110,85 @@ class TopUpFeatureTest extends TestCase
     }
 
     // ---- list packages -----------------------------------------------------
+
+    /**
+     * The session-id ledger guard only applies when a reference is passed; a
+     * direct purchase passes none, so repeat purchases of the same package
+     * (and a second user's first purchase) must still credit.
+     */
+    public function test_repeat_direct_purchases_of_the_same_package_each_credit(): void
+    {
+        $user = $this->makeUser();
+        $package = $this->makePackage('reveal', 50);
+
+        $this->postJson('/api/topup/purchase', ['package_id' => $package->id], $this->authHeaders($user))
+            ->assertStatus(201);
+        $this->postJson('/api/topup/purchase', ['package_id' => $package->id], $this->authHeaders($user))
+            ->assertStatus(201);
+
+        $this->assertSame(100, $user->fresh()->reveal_topup_credits);
+        $this->assertDatabaseCount('credit_transactions', 2);
+    }
+
+    public function test_two_users_can_each_buy_the_same_package(): void
+    {
+        $first = $this->makeUser();
+        $second = $this->makeUser();
+        $package = $this->makePackage('reveal', 50);
+
+        $this->postJson('/api/topup/purchase', ['package_id' => $package->id], $this->authHeaders($first))
+            ->assertStatus(201);
+
+        // The Sanctum RequestGuard caches the resolved user within one test process.
+        \Illuminate\Support\Facades\Auth::guard('sanctum')->forgetUser();
+
+        $this->postJson('/api/topup/purchase', ['package_id' => $package->id], $this->authHeaders($second))
+            ->assertStatus(201);
+
+        $this->assertSame(50, $first->fresh()->reveal_topup_credits);
+        $this->assertSame(50, $second->fresh()->reveal_topup_credits);
+    }
+
+    /**
+     * Expiry gate: an expired subscription blocks top-up purchases.
+     */
+    public function test_expired_subscription_blocks_topup_purchase(): void
+    {
+        $user = $this->makeUser();
+        $user->update(['subscription_expires_at' => now()->subDays(5)]);
+        $package = $this->makePackage('reveal', 50);
+
+        $this->postJson('/api/topup/purchase', ['package_id' => $package->id], $this->authHeaders($user))
+            ->assertStatus(403)
+            ->assertJsonPath('code', 'subscription_expired');
+
+        $user->refresh();
+        $this->assertSame(0, $user->reveal_topup_credits);
+    }
+
+    /**
+     * N9: an unknown wallet must fail loudly instead of silently crediting the
+     * reveal wallet.
+     */
+    public function test_unknown_wallet_throws_instead_of_crediting_reveal(): void
+    {
+        $user = $this->makeUser();
+        $package = $this->makePackage('ai', 50);
+
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('Unknown top-up wallet: ai');
+
+        (new \App\Services\TopUpService())->applyTopUp($user->id, $package);
+    }
+
+    public function test_transaction_type_throws_for_unknown_wallet(): void
+    {
+        $package = $this->makePackage('ai', 50);
+
+        $this->expectException(\InvalidArgumentException::class);
+
+        $package->transactionType();
+    }
 
     public function test_packages_lists_all_wallets(): void
     {
@@ -194,6 +274,25 @@ class TopUpFeatureTest extends TestCase
         $user = $this->makeUser();
 
         $this->postJson('/api/topup/purchase', ['package_id' => 99999], $this->authHeaders($user))
+            ->assertStatus(422);
+
+        $user->refresh();
+        $this->assertSame(0, $user->reveal_topup_credits);
+        $this->assertSame(0, $user->ai_gen_topup_credits);
+        $this->assertDatabaseCount('credit_transactions', 0);
+    }
+
+    /**
+     * F3: an unknown-wallet package is a server-side data error; the HTTP
+     * endpoint must answer 422, not 500 (InvalidArgumentException escaped the
+     * RuntimeException catch).
+     */
+    public function test_purchase_unknown_wallet_package_returns_422_not_500(): void
+    {
+        $user = $this->makeUser();
+        $package = $this->makePackage('ai', 50);
+
+        $this->postJson('/api/topup/purchase', ['package_id' => $package->id], $this->authHeaders($user))
             ->assertStatus(422);
 
         $user->refresh();

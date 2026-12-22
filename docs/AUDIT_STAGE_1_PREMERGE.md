@@ -68,7 +68,7 @@ Rollback notes:
 
 | Key | Required | Notes |
 | --- | --- | --- |
-| `STRIPE_WEBHOOK_SECRET` | **required** | Read by `config/cashier.php` → `cashier.webhook.secret`. Without it every webhook fails signature verification (400) and no credit/plan is applied. Must match the signing secret of the Stripe endpoint pointing at `/api/stripe/webhook`. |
+| `STRIPE_WEBHOOK_SECRET` | **required** | Read by `config/cashier.php` → `cashier.webhook.secret`. When it is empty/unset the webhook refuses every request with a **500** and alerts (never verifies against an empty key — stripe-php would accept a forged signature computed with an empty key), so no credit/plan is applied. Must match the signing secret of the Stripe endpoint pointing at `/api/stripe/webhook`. An invalid signature on a configured secret is a 400. |
 | `STRIPE_WEBHOOK_TOLERANCE` | optional | Defaults to 300 s. |
 | `STRIPE_KEY` / `STRIPE_SECRET` | required for checkout | Cashier client (now resolved lazily — missing keys no longer break non-payment routes). |
 | `STRIPE_CURRENCY` | optional | Default `usd`. |

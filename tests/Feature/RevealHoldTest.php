@@ -1,0 +1,451 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\CreditHold;
+use App\Models\EmailScraperJob;
+use App\Models\Person;
+use App\Models\RevealedContact;
+use App\Models\User;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Str;
+use Tests\TestCase;
+
+/**
+ * Two-phase reveal credits: hold at discovery -> capture on found, release on
+ * fail / timeout / empty. The server finalizes without a browser
+ * (`email-scraper:reconcile`), and the SPA finalize call captures the same
+ * hold instead of charging a second time.
+ */
+class RevealHoldTest extends TestCase
+{
+    use RefreshDatabase {
+        refreshDatabase as protected baseRefresh;
+    }
+
+    protected function refreshDatabase(): void
+    {
+        // no-op: schema created in setUp()
+    }
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        foreach ([
+            'credit_holds', 'email_scraper_jobs', 'revealed_contacts', 'my_contacts',
+            'credit_transactions', 'personal_access_tokens', 'people', 'users',
+        ] as $t) {
+            Schema::dropIfExists($t);
+        }
+
+        Schema::create('users', function ($t) {
+            $t->id();
+            $t->string('name')->nullable();
+            $t->string('email')->unique();
+            $t->string('password');
+            $t->integer('reveal_monthly_credits')->default(0);
+            $t->integer('reveal_topup_credits')->default(0);
+            $t->integer('ai_gen_monthly_credits')->default(0);
+            $t->integer('ai_gen_topup_credits')->default(0);
+            $t->timestamps();
+        });
+
+        Schema::create('people', function ($t) {
+            $t->uuid('id')->primary();
+            $t->string('first_name')->nullable();
+            $t->string('last_name')->nullable();
+            $t->text('email')->nullable();
+            $t->string('phone')->nullable();
+            $t->timestamps();
+        });
+
+        Schema::create('credit_transactions', function ($t) {
+            $t->id();
+            $t->foreignId('user_id')->constrained()->onDelete('cascade');
+            $t->integer('amount');
+            $t->string('type');
+            $t->string('description')->nullable();
+            $t->string('reference_id')->nullable();
+            $t->timestamps();
+        });
+
+        Schema::create('revealed_contacts', function ($t) {
+            $t->id();
+            $t->foreignId('user_id')->constrained()->onDelete('cascade');
+            $t->uuid('person_id');
+            $t->string('type');
+            $t->unsignedBigInteger('credit_transaction_id')->nullable();
+            $t->timestamps();
+        });
+
+        Schema::create('my_contacts', function ($t) {
+            $t->uuid('id')->primary();
+            $t->foreignId('user_id')->constrained()->onDelete('cascade');
+            $t->uuid('person_id');
+            $t->string('source')->default('manual');
+            $t->boolean('is_revealed')->default(false);
+            $t->timestamp('revealed_at')->nullable();
+            $t->timestamps();
+        });
+
+        Schema::create('email_scraper_jobs', function ($t) {
+            $t->id();
+            $t->char('job_uuid', 36);
+            $t->unsignedBigInteger('user_id');
+            $t->string('status')->default('pending');
+            $t->integer('progress')->default(0);
+            $t->text('error_message')->nullable();
+            $t->json('search_params')->nullable();
+            $t->string('search_type')->default('contact_enrichment');
+            $t->string('match_type');
+            $t->timestamp('started_at')->nullable();
+            $t->timestamp('completed_at')->nullable();
+            $t->timestamp('created_at')->nullable();
+            $t->timestamp('updated_at')->nullable();
+            $t->unique('job_uuid');
+        });
+
+        Schema::create('credit_holds', function ($t) {
+            $t->id();
+            $t->foreignId('user_id')->constrained()->onDelete('cascade');
+            $t->string('wallet', 16)->default('reveal');
+            $t->enum('source', ['monthly', 'topup']);
+            $t->integer('amount');
+            $t->enum('status', ['held', 'captured', 'released'])->default('held');
+            $t->string('holdable_type')->nullable();
+            $t->unsignedBigInteger('holdable_id')->nullable();
+            $t->string('reference_id')->nullable();
+            $t->string('description')->nullable();
+            $t->unsignedBigInteger('credit_transaction_id')->nullable();
+            $t->unsignedBigInteger('release_transaction_id')->nullable();
+            $t->timestamp('expires_at')->nullable();
+            $t->timestamp('captured_at')->nullable();
+            $t->timestamp('released_at')->nullable();
+            $t->timestamps();
+        });
+
+        Schema::create('personal_access_tokens', function ($t) {
+            $t->id();
+            $t->morphs('tokenable');
+            $t->string('name');
+            $t->string('token', 64)->unique();
+            $t->text('abilities')->nullable();
+            $t->timestamp('last_used_at')->nullable();
+            $t->timestamp('expires_at')->nullable();
+            $t->timestamps();
+        });
+    }
+
+    private function makeUser(int $monthly = 5, int $topup = 0): User
+    {
+        return User::create([
+            'name' => 'Hold Tester',
+            'email' => fake()->unique()->safeEmail(),
+            'password' => bcrypt('secret'),
+            'reveal_monthly_credits' => $monthly,
+            'reveal_topup_credits' => $topup,
+        ]);
+    }
+
+    private function makePerson(?string $email = null, ?string $phone = null): Person
+    {
+        return Person::create([
+            'id' => (string) Str::uuid(),
+            'first_name' => 'Hold',
+            'last_name' => 'Contact',
+            'email' => $email,
+            'phone' => $phone,
+        ]);
+    }
+
+    private function authHeaders(User $user): array
+    {
+        return [
+            'Authorization' => 'Bearer ' . $user->createToken('test')->plainTextToken,
+            'Accept' => 'application/json',
+        ];
+    }
+
+    private function reveal(User $user, Person $person, string $type = 'email')
+    {
+        return $this->postJson("/api/people/{$person->id}/reveal", ['type' => $type], $this->authHeaders($user));
+    }
+
+    private function reconcile(): void
+    {
+        $this->artisan('email-scraper:reconcile')->assertExitCode(0);
+    }
+
+    public function test_discovery_holds_one_credit_and_creates_the_job(): void
+    {
+        $user = $this->makeUser(5);
+        $person = $this->makePerson();
+
+        $this->reveal($user, $person)->assertStatus(202)->assertJsonPath('type', 'scraper_triggered');
+
+        $user->refresh();
+        $this->assertSame(4, $user->reveal_monthly_credits);
+
+        $job = EmailScraperJob::firstOrFail();
+        $hold = CreditHold::firstOrFail();
+        $this->assertSame('held', $hold->status);
+        $this->assertSame('monthly', $hold->source);
+        $this->assertSame(1, $hold->amount);
+        $this->assertSame($job->id, (int) $hold->holdable_id);
+        $this->assertSame($job->job_uuid, $hold->reference_id);
+        $this->assertTrue($hold->expires_at->between(now()->addMinutes(14), now()->addMinutes(16)));
+
+        $this->assertDatabaseHas('credit_transactions', [
+            'user_id' => $user->id,
+            'amount' => -1,
+            'type' => 'reveal_credit_deduction',
+            'reference_id' => $job->job_uuid,
+        ]);
+    }
+
+    public function test_one_credit_cannot_start_a_second_background_job(): void
+    {
+        $user = $this->makeUser(1);
+        $a = $this->makePerson();
+        $b = $this->makePerson();
+
+        $this->reveal($user, $a)->assertStatus(202);
+        $this->reveal($user, $b)->assertStatus(403)->assertJsonPath('system', 'reveal');
+
+        $this->assertSame(1, EmailScraperJob::count());
+        $this->assertSame(1, CreditHold::count());
+        $this->assertSame(0, (int) $user->fresh()->reveal_monthly_credits);
+    }
+
+    public function test_no_credits_means_no_job_and_no_hold(): void
+    {
+        $user = $this->makeUser(0, 0);
+        $person = $this->makePerson();
+
+        $this->reveal($user, $person)->assertStatus(403);
+
+        $this->assertSame(0, EmailScraperJob::count());
+        $this->assertSame(0, CreditHold::count());
+    }
+
+    public function test_finalize_after_discovery_captures_the_hold_without_a_second_charge(): void
+    {
+        $user = $this->makeUser(5);
+        $person = $this->makePerson();
+        $headers = $this->authHeaders($user);
+
+        $this->postJson("/api/people/{$person->id}/reveal", ['type' => 'email'], $headers)->assertStatus(202);
+
+        // The worker stored the email and completed the job.
+        $person->update(['email' => json_encode(['found@acme.com'])]);
+        EmailScraperJob::query()->update(['status' => 'completed']);
+
+        $this->postJson("/api/people/{$person->id}/reveal", ['type' => 'email'], $headers)
+            ->assertStatus(200)
+            ->assertJsonPath('status', 'success')
+            ->assertJsonPath('value', json_encode(['found@acme.com']));
+
+        $user->refresh();
+        $this->assertSame(4, $user->reveal_monthly_credits, 'the hold is the payment, no second charge');
+        $this->assertSame('captured', CreditHold::firstOrFail()->status);
+        $this->assertSame(1, RevealedContact::count());
+        $this->assertSame(1, DB::table('credit_transactions')->where('type', 'reveal_credit_deduction')->count());
+        $this->assertSame(0, DB::table('credit_transactions')->where('type', 'reveal_credit_refund')->count());
+    }
+
+    public function test_reconcile_captures_a_completed_job_with_no_browser(): void
+    {
+        $user = $this->makeUser(5);
+        $person = $this->makePerson();
+
+        $this->reveal($user, $person)->assertStatus(202);
+
+        $person->update(['email' => json_encode(['found@acme.com'])]);
+        EmailScraperJob::query()->update(['status' => 'completed']);
+
+        $this->reconcile();
+
+        $user->refresh();
+        $this->assertSame(4, $user->reveal_monthly_credits);
+        $this->assertSame('captured', CreditHold::firstOrFail()->status);
+        $this->assertDatabaseHas('revealed_contacts', [
+            'user_id' => $user->id,
+            'person_id' => $person->id,
+            'type' => 'email',
+        ]);
+        $this->assertDatabaseHas('my_contacts', [
+            'user_id' => $user->id,
+            'person_id' => $person->id,
+            'is_revealed' => true,
+        ]);
+        $this->assertSame(1, DB::table('credit_transactions')->where('type', 'reveal_credit_deduction')->count());
+
+        // Idempotent: a second run changes nothing.
+        $this->reconcile();
+        $this->assertSame(1, RevealedContact::count());
+        $this->assertSame(0, DB::table('credit_transactions')->where('type', 'reveal_credit_refund')->count());
+    }
+
+    public function test_reconcile_releases_a_failed_job_and_refunds_the_same_wallet(): void
+    {
+        $user = $this->makeUser(0, 5);
+        $person = $this->makePerson();
+
+        $this->reveal($user, $person)->assertStatus(202);
+
+        $user->refresh();
+        $this->assertSame(0, $user->reveal_monthly_credits);
+        $this->assertSame(4, $user->reveal_topup_credits);
+        $this->assertSame('topup', CreditHold::firstOrFail()->source);
+
+        EmailScraperJob::query()->update(['status' => 'failed']);
+
+        $this->reconcile();
+
+        $user->refresh();
+        $this->assertSame(0, $user->reveal_monthly_credits, 'refund must not land in the other wallet');
+        $this->assertSame(5, $user->reveal_topup_credits);
+
+        $hold = CreditHold::firstOrFail();
+        $this->assertSame('released', $hold->status);
+        $this->assertNotNull($hold->release_transaction_id);
+        $this->assertDatabaseHas('credit_transactions', [
+            'user_id' => $user->id,
+            'amount' => 1,
+            'type' => 'reveal_credit_refund',
+            'reference_id' => $hold->reference_id,
+        ]);
+        $this->assertSame(0, RevealedContact::count());
+    }
+
+    public function test_reconcile_releases_an_expired_hold_and_fails_the_stuck_job(): void
+    {
+        $user = $this->makeUser(5);
+        $person = $this->makePerson();
+
+        $this->reveal($user, $person)->assertStatus(202);
+
+        CreditHold::query()->update(['expires_at' => now()->subMinute()]);
+
+        $this->reconcile();
+
+        $user->refresh();
+        $this->assertSame(5, $user->reveal_monthly_credits);
+        $this->assertSame('released', CreditHold::firstOrFail()->status);
+
+        $job = EmailScraperJob::firstOrFail();
+        $this->assertSame('failed', $job->status);
+        $this->assertSame('timed out waiting for enrichment', $job->error_message);
+    }
+
+    public function test_reconcile_keeps_a_fresh_pending_hold(): void
+    {
+        $user = $this->makeUser(5);
+        $person = $this->makePerson();
+
+        $this->reveal($user, $person)->assertStatus(202);
+
+        $this->reconcile();
+
+        $user->refresh();
+        $this->assertSame(4, $user->reveal_monthly_credits);
+        $this->assertSame('held', CreditHold::firstOrFail()->status);
+        $this->assertSame('pending', EmailScraperJob::firstOrFail()->status);
+    }
+
+    public function test_reconcile_releases_when_a_completed_job_still_has_no_value(): void
+    {
+        $user = $this->makeUser(5);
+        $person = $this->makePerson();
+
+        $this->reveal($user, $person)->assertStatus(202);
+        EmailScraperJob::query()->update(['status' => 'completed']); // no email written
+
+        $this->reconcile();
+
+        $user->refresh();
+        $this->assertSame(5, $user->reveal_monthly_credits);
+        $this->assertSame('released', CreditHold::firstOrFail()->status);
+        $this->assertSame(0, RevealedContact::count());
+    }
+
+    public function test_finalize_after_server_capture_charges_nothing_and_returns_the_value(): void
+    {
+        $user = $this->makeUser(5);
+        $person = $this->makePerson();
+
+        $this->reveal($user, $person)->assertStatus(202);
+        $person->update(['email' => json_encode(['found@acme.com'])]);
+        EmailScraperJob::query()->update(['status' => 'completed']);
+
+        $this->reconcile();
+
+        $this->postJson("/api/people/{$person->id}/reveal", ['type' => 'email'], $this->authHeaders($user))
+            ->assertStatus(200)
+            ->assertJsonPath('status', 'success')
+            ->assertJsonPath('message', 'Contact already revealed.')
+            ->assertJsonPath('value', json_encode(['found@acme.com']));
+
+        $user->refresh();
+        $this->assertSame(4, $user->reveal_monthly_credits);
+        $this->assertSame(1, RevealedContact::count());
+    }
+
+    // ---- U7: CreditService::hold() fails loudly on misuse -------------------
+
+    public function test_hold_rejects_a_non_reveal_wallet(): void
+    {
+        $user = $this->makeUser(5);
+
+        $this->expectException(\InvalidArgumentException::class);
+
+        app(\App\Services\CreditService::class)->hold(
+            $user->id, 1, 'bad wallet', null, null, null, 'ai_gen'
+        );
+    }
+
+    public function test_hold_requires_one_wallet_to_cover_the_cost(): void
+    {
+        $user = $this->makeUser(1, 1); // 1 monthly + 1 topup, cost 2
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('covered by one wallet');
+
+        app(\App\Services\CreditService::class)->hold(
+            $user->id, 2, 'split wallet', null, null, null, 'reveal'
+        );
+    }
+
+    public function test_hold_uses_the_topup_wallet_when_monthly_is_empty(): void
+    {
+        $user = $this->makeUser(0, 3);
+
+        $hold = app(\App\Services\CreditService::class)->hold(
+            $user->id, 1, 'topup hold', null, null, null, 'reveal'
+        );
+
+        $this->assertSame('topup', $hold->source);
+        $this->assertSame(2, (int) $user->fresh()->reveal_topup_credits);
+        $this->assertSame(0, (int) $user->fresh()->reveal_monthly_credits);
+    }
+
+    // ---- U9: only insufficient-credit failures map to 403 --------------------
+
+    public function test_discovery_rethrows_unrelated_runtime_exceptions(): void
+    {
+        $this->app->instance(\App\Services\CreditService::class, new class extends \App\Services\CreditService {
+            public function hold(int $userId, int $cost, string $description, ?string $referenceId = null, ?\Illuminate\Database\Eloquent\Model $holdable = null, ?\Illuminate\Support\Carbon $expiresAt = null, string $wallet = 'reveal', string $ledgerType = 'reveal_credit_deduction'): \App\Models\CreditHold
+            {
+                throw new \RuntimeException('boom: unrelated failure');
+            }
+        });
+
+        $user = $this->makeUser(5);
+        $person = $this->makePerson();
+
+        $this->reveal($user, $person)->assertStatus(500);
+    }
+}

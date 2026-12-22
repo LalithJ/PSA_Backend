@@ -72,8 +72,17 @@ class SearchJobService
             ->first();
 
         if ($existing) {
-            $this->subscribe($user, $existing->uuid);
-            return ['uuid' => $existing->uuid, 'jobUuid' => $existing->uuid, 'reused' => true];
+            // Only non-owners need a subscriber row; the owner already sees the
+            // job through search_jobs.user_id.
+            if ((int) $existing->user_id !== (int) $user->id) {
+                $this->subscribe($user, $existing->uuid);
+            }
+            return [
+                'uuid' => $existing->uuid,
+                'jobUuid' => $existing->uuid,
+                'reused' => true,
+                'status' => $existing->status,
+            ];
         }
 
         // Try to reserve the active fingerprint by inserting a NEW job.
@@ -101,8 +110,15 @@ class SearchJobService
                     ->where('active_fingerprint', $job->active_fingerprint)
                     ->first();
                 if ($winner) {
-                    $this->subscribe($user, $winner->uuid);
-                    return ['uuid' => $winner->uuid, 'jobUuid' => $winner->uuid, 'reused' => true];
+                    if ((int) $winner->user_id !== (int) $user->id) {
+                        $this->subscribe($user, $winner->uuid);
+                    }
+                    return [
+                        'uuid' => $winner->uuid,
+                        'jobUuid' => $winner->uuid,
+                        'reused' => true,
+                        'status' => $winner->status,
+                    ];
                 }
             }
             throw $e; // not a dedup race - re-raise
@@ -110,7 +126,7 @@ class SearchJobService
 
         $this->createAttempt($job);
 
-        return ['uuid' => $job->uuid, 'jobUuid' => $job->uuid, 'reused' => false];
+        return ['uuid' => $job->uuid, 'jobUuid' => $job->uuid, 'reused' => false, 'status' => $job->status];
     }
 
     protected function subscribe(User $user, string $jobUuid): void

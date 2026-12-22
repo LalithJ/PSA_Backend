@@ -20,7 +20,7 @@ class EmailScraperJobController extends Controller
                 ->firstOrFail();
 
             // Ensure user owns this job (basic auth check)
-            if ($job->user_id !== auth()->id()) {
+            if ((int) $job->user_id !== (int) auth()->id()) {
                 return response()->json([
                     'success' => false,
                     'message' => 'Unauthorized access to this job'

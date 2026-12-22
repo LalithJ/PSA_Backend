@@ -278,6 +278,13 @@ class SearchJobRealtimePollTest extends TestCase
         $this->assertSame(SearchJob::STATUS_FAILED, $fresh->status);
         $this->assertNull($fresh->active_fingerprint);
         $this->assertNotNull($fresh->completed_at);
+
+        // The provider attempt must not stay 'running' after a 404 status.
+        $attempt = SearchProviderAttempt::where('search_job_uuid', $job->uuid)->firstOrFail();
+        $this->assertSame('failed', $attempt->status);
+        $this->assertSame('failed', $attempt->outcome);
+        $this->assertNotNull($attempt->completed_at);
+        $this->assertStringContainsString('Provider job not found', (string) $attempt->error_message);
     }
 
     public function test_results_404_after_completed_fails_and_releases_fingerprint(): void
@@ -300,6 +307,73 @@ class SearchJobRealtimePollTest extends TestCase
         $this->assertNull($fresh->active_fingerprint);
         $this->assertNotNull($fresh->completed_at);
         $this->assertSame(0, $calls, 'importer must not run when results 404s');
+
+        // The provider attempt must be closed out by finalizeFailure() too.
+        $attempt = SearchProviderAttempt::where('search_job_uuid', $job->uuid)->firstOrFail();
+        $this->assertSame('failed', $attempt->status);
+        $this->assertSame('failed', $attempt->outcome);
+        $this->assertNotNull($attempt->completed_at);
+        $this->assertStringContainsString('Provider job not found', (string) $attempt->error_message);
+    }
+
+    /**
+     * N11: attempts() is ordered by sequence ASC, so the newest attempt must be
+     * picked explicitly (sortByDesc('sequence')), not attempts->first().
+     */
+    public function test_show_reports_the_latest_attempt_by_sequence(): void
+    {
+        $user = $this->user();
+        $job = $this->makeJob($user, SearchJob::STATUS_RUNNING, 40);
+
+        $second = new SearchProviderAttempt();
+        $second->search_job_uuid = $job->uuid;
+        $second->provider = 'prospeo';
+        $second->sequence = 2;
+        $second->status = 'running';
+        $second->idempotency_key = (string) Str::uuid();
+        $second->provider_reference = 'ref-second';
+        $second->save();
+
+        $provider = \Mockery::mock(SearchProviderContract::class);
+        $provider->shouldReceive('status')->andReturn(['state' => 'pending', 'progress' => 40]);
+        $calls = 0;
+        $this->app->instance(SearchJobRunner::class, new SearchJobRunner($provider, $this->fakeImporter($calls)));
+
+        $this->actingAs($user, 'sanctum')
+            ->getJson("/api/search-jobs/{$job->uuid}")
+            ->assertOk()
+            ->assertJsonPath('providerReference', 'ref-second');
+    }
+
+    /**
+     * F5: the runner must poll the LATEST attempt (highest sequence), not the
+     * oldest one (attempts() is ordered ASC). Today there is always one attempt,
+     * so this pins the contract before provider chaining is enabled.
+     */
+    public function test_runner_uses_the_latest_attempt_by_sequence(): void
+    {
+        $user = $this->user();
+        $job = $this->makeJob($user, SearchJob::STATUS_RUNNING, 40);
+
+        $second = new SearchProviderAttempt();
+        $second->search_job_uuid = $job->uuid;
+        $second->provider = 'prospeo';
+        $second->sequence = 2;
+        $second->status = 'running';
+        $second->idempotency_key = (string) Str::uuid();
+        $second->provider_reference = 'ref-second';
+        $second->save();
+
+        $provider = \Mockery::mock(SearchProviderContract::class);
+        $provider->shouldReceive('status')->once()
+            ->with('ref-second')
+            ->andReturn(['state' => 'pending', 'progress' => 45]);
+
+        $calls = 0;
+        $out = (new SearchJobRunner($provider, $this->fakeImporter($calls)))->runJob($job->uuid);
+
+        $this->assertSame(SearchJob::STATUS_RUNNING, $out['status'] ?? null);
+        $this->assertSame(45, SearchJob::query()->where('uuid', $job->uuid)->value('progress'));
     }
 
     public function test_completed_job_finalizes_once_and_releases_fingerprint(): void
