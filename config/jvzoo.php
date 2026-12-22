@@ -30,7 +30,9 @@ return [
     |              Prospecting Platform (Dissemify SaaS) (Compliance)" —
     |              $3 trial for 7 days, then $15/month starter rebill
     |              (initial_days = 7, renewal_days = 30, price = 15.00)
-    |   pro      : $39/month (initial_days = 0)
+    |   pro      : $39/month (initial_days = 0) — LIVE product 470785 (JVZoo
+    |              $39/month upsell; its SALE carries the Starter receipt in
+    |              cupsellreceipt)
     |   enterprise: $79/month, outside the trial funnel (initial_days = 0)
     |
     | initial_days : days granted on SALE (trial length; 0 = none)
@@ -55,7 +57,8 @@ return [
         // LIVE product (owner, 2026-12-22): one product, $3 trial -> $15/month
         // starter rebill. The plan renews monthly at the base plan cost.
         '463081' => ['plan' => 'starter', 'initial_days' => 7, 'renewal_days' => 30, 'grace_days' => 3, 'price' => 15.00],
-        // 'PRODUCT_ID_PRO' => ['plan' => 'pro', 'initial_days' => 0, 'renewal_days' => 30, 'grace_days' => 3, 'price' => 39.00],
+        // LIVE product (owner, 2026-12-22): Pro, $39/month upsell (no trial).
+        '470785' => ['plan' => 'pro', 'initial_days' => 0, 'renewal_days' => 30, 'grace_days' => 3, 'price' => 39.00],
         // 'PRODUCT_ID_ENTERPRISE' => ['plan' => 'enterprise', 'initial_days' => 0, 'renewal_days' => 30, 'grace_days' => 3, 'price' => 79.00],
     ],
 

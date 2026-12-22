@@ -679,4 +679,153 @@ class JvzooIpnTest extends TestCase
         $this->assertSame(300, $user->ai_gen_monthly_credits);
         $this->assertSame(0, \Illuminate\Support\Facades\DB::table('payment_unfulfilled_events')->count());
     }
+
+    private function useLiveProducts(): void
+    {
+        config(['jvzoo.products' => (require config_path('jvzoo.php'))['products']]);
+    }
+
+    /**
+     * Live upsell (owner 2026-12-22): Starter trial 463081, then the Pro upsell
+     * 470785 ($39/month) carrying the Starter receipt in cupsellreceipt.
+     */
+    public function test_live_upsell_pro_470785_after_starter_trial_leaves_one_account_on_pro(): void
+    {
+        $this->useLiveProducts();
+
+        $proProduct = config('jvzoo.products.470785');
+        $this->assertSame('pro', $proProduct['plan']);
+        $this->assertSame(0, $proProduct['initial_days']);
+        $this->assertSame(30, $proProduct['renewal_days']);
+        $this->assertEquals(39.00, $proProduct['price']);
+
+        // 1. Starter trial sale.
+        $this->postIpn($this->payload([
+            'cproditem' => '463081', 'ctransamount' => '3.00',
+            'ctransreceipt' => 'TRIAL-1', 'ctranstime' => '1700000000',
+        ]))->assertOk();
+        $user = User::where('email', 'jane@example.com')->firstOrFail();
+        $this->assertSame('starter', $user->plan->slug);
+
+        // 2. Pro upsell sale, parent receipt = the Starter receipt.
+        $this->postIpn($this->payload([
+            'cproditem' => '470785', 'ctransamount' => '39.00',
+            'ctransreceipt' => 'PRO-1', 'ctranstime' => '1700000100',
+            'cupsellreceipt' => 'TRIAL-1',
+        ]))->assertOk();
+
+        $this->assertSame(1, User::count(), 'the upsell must land on the same account');
+        $user->refresh();
+        $this->assertSame('pro', $user->plan->slug);
+        $this->assertSame('470785', $user->subscription_product_id);
+        $this->assertTrue($user->subscription_expires_at->between(now()->addDays(30)->subMinute(), now()->addDays(30)->addMinute()));
+        $this->assertSame(1000, $user->reveal_monthly_credits);
+        $this->assertSame(0, \Illuminate\Support\Facades\DB::table('payment_unfulfilled_events')->count());
+    }
+
+    /**
+     * A late Starter BILL arriving after the Pro upgrade must not downgrade the
+     * account (flagged as bill_for_other_product, expiry unchanged).
+     */
+    public function test_late_starter_bill_after_pro_upgrade_is_flagged_and_does_not_downgrade(): void
+    {
+        $this->useLiveProducts();
+
+        $this->postIpn($this->payload([
+            'cproditem' => '463081', 'ctransamount' => '3.00',
+            'ctransreceipt' => 'TRIAL-1', 'ctranstime' => '1700000000',
+        ]))->assertOk();
+        $this->postIpn($this->payload([
+            'cproditem' => '470785', 'ctransamount' => '39.00',
+            'ctransreceipt' => 'PRO-1', 'ctranstime' => '1700000100',
+            'cupsellreceipt' => 'TRIAL-1',
+        ]))->assertOk();
+
+        $user = User::where('email', 'jane@example.com')->firstOrFail();
+        $expiryBefore = $user->subscription_expires_at->copy();
+
+        // Late Starter BILL for the old product.
+        $this->postIpn($this->payload([
+            'cproditem' => '463081', 'ctransaction' => 'BILL', 'ctransamount' => '15.00',
+            'ctransreceipt' => 'TRIAL-1', 'ctranstime' => '1700600000',
+        ]))->assertOk();
+
+        $user->refresh();
+        $this->assertSame('pro', $user->plan->slug, 'a late Starter BILL must not downgrade Pro');
+        $this->assertSame('470785', $user->subscription_product_id);
+        $this->assertTrue($user->subscription_expires_at->equalTo($expiryBefore), 'a late Starter BILL must not touch the Pro expiry');
+        $this->assertNull($user->suspended_at);
+        $this->assertDatabaseHas('payment_unfulfilled_events', [
+            'provider' => 'jvzoo',
+            'reason' => 'bill_for_other_product',
+        ]);
+    }
+
+    /**
+     * A late Starter refund after the Pro upgrade must not suspend Pro.
+     */
+    public function test_late_starter_refund_after_pro_upgrade_does_not_suspend_pro(): void
+    {
+        $this->useLiveProducts();
+
+        $this->postIpn($this->payload([
+            'cproditem' => '463081', 'ctransamount' => '3.00',
+            'ctransreceipt' => 'TRIAL-1', 'ctranstime' => '1700000000',
+        ]))->assertOk();
+        $this->postIpn($this->payload([
+            'cproditem' => '470785', 'ctransamount' => '39.00',
+            'ctransreceipt' => 'PRO-1', 'ctranstime' => '1700000100',
+            'cupsellreceipt' => 'TRIAL-1',
+        ]))->assertOk();
+
+        // Late refund of the Starter trial product.
+        $this->postIpn($this->payload([
+            'cproditem' => '463081', 'ctransaction' => 'RFND', 'ctransamount' => '3.00',
+            'ctransreceipt' => 'TRIAL-1', 'ctranstime' => '1700600000',
+        ]))->assertOk();
+
+        $user = User::where('email', 'jane@example.com')->firstOrFail();
+        $this->assertSame('pro', $user->plan->slug);
+        $this->assertSame('470785', $user->subscription_product_id);
+        $this->assertNull($user->suspended_at, 'a Starter refund must not suspend the Pro account');
+        $this->assertSame(0, \Illuminate\Support\Facades\DB::table('payment_unfulfilled_events')->count());
+    }
+
+    /**
+     * Out-of-order delivery: the Pro upsell arrives before the Starter trial it
+     * references. The Pro sale creates the account; the late Starter SALE is a
+     * lower tier and must be ignored (one account, still Pro).
+     */
+    public function test_pro_upsell_arriving_before_the_starter_sale_ends_on_pro(): void
+    {
+        $this->useLiveProducts();
+
+        // Pro first; its parent receipt (TRIAL-LATE) is not stored yet.
+        $this->postIpn($this->payload([
+            'cproditem' => '470785', 'ctransamount' => '39.00',
+            'ctransreceipt' => 'PRO-EARLY', 'ctranstime' => '1700000000',
+            'cupsellreceipt' => 'TRIAL-LATE',
+        ]))->assertOk();
+
+        $user = User::where('email', 'jane@example.com')->firstOrFail();
+        $this->assertSame('pro', $user->plan->slug);
+        $proExpiry = $user->subscription_expires_at->copy();
+
+        // The Starter trial sale arrives late.
+        $this->postIpn($this->payload([
+            'cproditem' => '463081', 'ctransamount' => '3.00',
+            'ctransreceipt' => 'TRIAL-LATE', 'ctranstime' => '1700000100',
+        ]))->assertOk();
+
+        $this->assertSame(1, User::count(), 'the late Starter sale must not create a second account');
+        $user->refresh();
+        $this->assertSame('pro', $user->plan->slug, 'a late Starter sale must not downgrade Pro');
+        $this->assertSame('470785', $user->subscription_product_id);
+        $this->assertTrue($user->subscription_expires_at->equalTo($proExpiry), 'the late Starter sale must not shorten the Pro expiry');
+        $this->assertSame(1000, $user->reveal_monthly_credits);
+
+        // The late Starter SALE is recorded as ignored.
+        $late = \Illuminate\Support\Facades\DB::table('jvzoo_ipn_events')->where('receipt', 'TRIAL-LATE')->first();
+        $this->assertSame('ignored', $late->status);
+    }
 }

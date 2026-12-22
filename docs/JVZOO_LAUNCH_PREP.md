@@ -25,6 +25,13 @@ create an account or change a plan.
 The $3 / 7-day Starter trial is a JVZoo product setting, not a plan column. The migration is
 idempotent (update by slug) and reversible (`down()` restores the old values).
 
+**Live JVZoo products** (`config/jvzoo.php` → `products`, owner 2026-12-22):
+
+| Product id | Plan | Billing | `initial_days` | `renewal_days` | `grace_days` | Price |
+| --- | --- | --- | --- | --- | --- | --- |
+| `463081` | starter | $3 trial 7 days → $15/month rebill | 7 | 30 | 3 | 15.00 |
+| `470785` | pro | $39/month upsell (no trial; SALE carries the Starter receipt in `cupsellreceipt`) | 0 | 30 | 3 | 39.00 |
+
 Manual SQL (if not using `php artisan migrate --force`):
 
 ```sql
