@@ -50,5 +50,14 @@ class MigrationsTest extends TestCase
         $this->assertEquals(15.00, (float) $starter->price);
         $this->assertSame(300, (int) $starter->ai_gen_limit);
         $this->assertEquals(0.00, (float) $starter->annual_price);
+
+        // N2: deleting a plan must not cascade-delete its users (migration 000003).
+        $fk = DB::selectOne(
+            "select DELETE_RULE as rule from information_schema.REFERENTIAL_CONSTRAINTS
+             where CONSTRAINT_SCHEMA = database() and TABLE_NAME = 'users'
+             and CONSTRAINT_NAME = 'users_subscription_plan_id_foreign'"
+        );
+        $this->assertNotNull($fk, 'users.subscription_plan_id FK missing');
+        $this->assertSame('RESTRICT', strtoupper((string) $fk->rule));
     }
 }
