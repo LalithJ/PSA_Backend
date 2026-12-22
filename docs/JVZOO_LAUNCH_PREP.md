@@ -240,14 +240,27 @@ an invalid override fails and leaves the row pending).
 - **Set-password tokens are long-lived**: `auth.passwords.users.expire` = 4320 min (3 days, `SET_PASSWORD_TOKEN_EXPIRE_MINUTES`).
   `POST /api/set-password/resend` (public, throttle 5/min) re-sends the link with an identical response whether or not the
   address exists. A mail failure is recorded through the dead-letter path (`provider: system`, `event_kind: set_password_mail`,
-  `reason: mail_failed`) so the link can be re-sent.
+  `reason: mail_failed`) so the link can be re-sent. A per-email limiter (3 per 10 minutes, `set-password-resend:{sha256}`) sits on top of the per-IP route throttle.
 - **Empty `JVZOO_IPN_SECRET`**: the IPN endpoint refuses with **500** and alerts (never verifies against an empty secret).
 - **IPN rate limiting**: `/api/jvzoo/ipn` has no route throttle — valid IPNs are unlimited; failed signatures are counted per IP
   (`jvzoo-ipn-bad:{ip}`, 1 h window), 429 after 30, and an alert fires at the 5th failure. `/api/stripe/webhook` is outside the
   `api` limiter (that limiter only applies to the authenticated group) and keeps its explicit `throttle:120,1`.
+- **P1**: `/api/jvzoo/ipn` is exempt from `TrimStrings` / `ConvertEmptyStringsToNull` — cverify hashes the exact posted
+  values, so trimming a padded `ccustname` turned a valid IPN into a 403.
+- **P2**: a duplicate IPN whose stored row is still `received` after 5 minutes is alerted and reprocessed on the JVZoo retry
+  (a crash between persist and process no longer loses the sale).
+- **P7**: `cvendthru` is trusted only when the buyer's `ccustemail` matches that account's email; otherwise the email lookup
+  wins (a buyer-supplied cvendthru cannot touch another account).
+- **P5**: a duplicate-email race on SALE is re-resolved under a locking read and applied as an upgrade (the sale is never lost).
+- **P3**: `payments:unfulfilled --replay=jvzoo:<key>` sets the dead-letter row to `replayed` only when the processor returns
+  `processed`; unfulfillable events stay `pending`.
 - **A product is a trial when `initial_days > 0`** (SALE expiry = now + `initial_days`); `renewal_days = null` means it never
   renews. Mode B = trial product (`initial_days: 7`, `renewal_days: null`) + a separate monthly product (`initial_days: 0`,
-  `renewal_days: 30`).
+  `renewal_days: 30`). **A REBILLING trial product (trial that converts to monthly) MUST set `renewal_days = 30`** — a BILL
+  on a product with `renewal_days = null` is still flagged `non_rebilling_product`, but it now renews for
+  `config('jvzoo.default_renewal_days', 30)` so a paying customer is never locked out by the config mistake.
+- **Grace days**: `grace_days` should be at least 3 (the live product 463081 uses 3) — JVZoo retries a failed rebill 3x over
+  7 days, and the gate blocks only after expiry + grace. A SALE/BILL never shortens an existing later expiry.
 - **Upsell**: a SALE carrying `cupsellreceipt` resolves the buyer from the original SALE event with that receipt (then
   `cvendthru`, then e-mail). **Tier rule**: a lower-tier SALE never downgrades a higher tier (`config('jvzoo.plan_tiers')`).
   **Expiry rule**: a SALE never shortens an existing later expiry. **BILL flags**: `non_rebilling_product` (renewal_days null)

@@ -155,7 +155,7 @@ class TopUpFeatureTest extends TestCase
     public function test_expired_subscription_blocks_topup_purchase(): void
     {
         $user = $this->makeUser();
-        $user->update(['subscription_expires_at' => now()->subDay()]);
+        $user->update(['subscription_expires_at' => now()->subDays(5)]);
         $package = $this->makePackage('reveal', 50);
 
         $this->postJson('/api/topup/purchase', ['package_id' => $package->id], $this->authHeaders($user))

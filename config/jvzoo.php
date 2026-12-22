@@ -45,15 +45,26 @@ return [
         // so a BILL for it is flagged. price is the configured display price
         // (the base plan monthly cost; BILL renews at that cost).
         //
+        // IMPORTANT: a REBILLING trial product (trial that converts to a monthly
+        // charge) MUST set renewal_days = 30 — otherwise a BILL is flagged as
+        // non_rebilling_product (it still renews for default_renewal_days, but
+        // the flag is an ops error signal). grace_days should be >= 3 so a
+        // failed rebill (JVZoo retries 3x over 7 days) does not lock the
+        // customer out before the retries finish.
+        //
         // LIVE product (owner, 2026-12-22): one product, $3 trial -> $15/month
         // starter rebill. The plan renews monthly at the base plan cost.
-        '463081' => ['plan' => 'starter', 'initial_days' => 7, 'renewal_days' => 30, 'grace_days' => 0, 'price' => 15.00],
-        // 'PRODUCT_ID_PRO' => ['plan' => 'pro', 'initial_days' => 0, 'renewal_days' => 30, 'grace_days' => 0, 'price' => 39.00],
-        // 'PRODUCT_ID_ENTERPRISE' => ['plan' => 'enterprise', 'initial_days' => 0, 'renewal_days' => 30, 'grace_days' => 0, 'price' => 79.00],
+        '463081' => ['plan' => 'starter', 'initial_days' => 7, 'renewal_days' => 30, 'grace_days' => 3, 'price' => 15.00],
+        // 'PRODUCT_ID_PRO' => ['plan' => 'pro', 'initial_days' => 0, 'renewal_days' => 30, 'grace_days' => 3, 'price' => 39.00],
+        // 'PRODUCT_ID_ENTERPRISE' => ['plan' => 'enterprise', 'initial_days' => 0, 'renewal_days' => 30, 'grace_days' => 3, 'price' => 79.00],
     ],
 
     // Grace days used when the user's plan has no product mapping.
     'default_grace_days' => (int) env('JVZOO_GRACE_DAYS', 0),
+
+    // Renewal period used by BILL when the product's renewal_days is null
+    // (config mismatch — flagged, but a paying customer is still renewed).
+    'default_renewal_days' => 30,
 
     // Plan ranking for "a lower-tier event never downgrades a higher tier".
     'plan_tiers' => [

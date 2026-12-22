@@ -114,16 +114,27 @@ class UnfulfilledPaymentsCommand extends Command
                 return 'skipped';
             }
 
-            DB::table('payment_unfulfilled_events')->where('id', $row->id)->update([
-                'status' => 'replayed',
-                'replayed_at' => now(),
-                'updated_at' => now(),
-            ]);
+            $outcome = $processor->process($payload, $eventId);
 
-            return $processor->process($payload, $eventId);
+            // Only a fulfilled replay closes the dead-letter row. `ignored` /
+            // `unknown_product` / `unknown_plan` / `unfulfilled` mean nothing
+            // was delivered, so the row stays pending for a later retry (P3).
+            if ($outcome === 'processed') {
+                DB::table('payment_unfulfilled_events')->where('id', $row->id)->update([
+                    'status' => 'replayed',
+                    'replayed_at' => now(),
+                    'updated_at' => now(),
+                ]);
+            }
+
+            return $outcome;
         });
 
         $this->info("Replay outcome: {$status}");
+
+        if ($status !== 'processed' && $status !== 'skipped') {
+            $this->warn('The dead-letter row was left pending (nothing was fulfilled).');
+        }
 
         return self::SUCCESS;
     }

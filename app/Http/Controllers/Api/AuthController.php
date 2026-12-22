@@ -10,6 +10,7 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Validation\ValidationException;
 
 class AuthController extends Controller
@@ -169,8 +170,22 @@ class AuthController extends Controller
     public function resendSetPassword(Request $request, \App\Services\Accounts\SetPasswordLink $links): JsonResponse
     {
         $data = $request->validate(['email' => 'required|email']);
+        $email = strtolower(trim((string) $data['email']));
 
-        $user = \App\Models\User::whereRaw('LOWER(email) = ?', [strtolower($data['email'])])->first();
+        // Per-address throttle on top of the per-IP route throttle: one inbox
+        // must not be flooded from many IPs. Enumeration-safe: the response is
+        // identical whether or not the address has an account.
+        $key = 'set-password-resend:' . hash('sha256', $email);
+
+        if (RateLimiter::tooManyAttempts($key, 3)) {
+            return response()->json([
+                'message' => 'If that address has an account, a new link has been sent.',
+            ]);
+        }
+
+        RateLimiter::hit($key, 600); // 3 per 10 minutes per address
+
+        $user = \App\Models\User::whereRaw('LOWER(email) = ?', [$email])->first();
 
         if ($user) {
             $links->send($user);

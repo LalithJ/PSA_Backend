@@ -6,6 +6,8 @@ use App\Models\SubscriptionPlan;
 use App\Models\User;
 use App\Services\Accounts\SetPasswordLink;
 use App\Services\Payments\UnfulfilledPayments;
+use Illuminate\Database\QueryException;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Str;
@@ -99,16 +101,19 @@ class JvzooIpnProcessor
 
     private function resolveUserByVendorOrEmail(array $payload): ?User
     {
+        $email = strtolower(trim((string) ($payload['ccustemail'] ?? '')));
         $candidate = trim((string) ($payload['cvendthru'] ?? ''));
 
         if ($candidate !== '' && ctype_digit($candidate)) {
             $user = User::find((int) $candidate);
-            if ($user) {
+
+            // cvendthru is a purchase-link parameter a buyer can influence, so
+            // the id is only trusted when the buyer's email matches that
+            // account (P7). Otherwise fall through to the email lookup.
+            if ($user && $email !== '' && strtolower((string) $user->email) === $email) {
                 return $user;
             }
         }
-
-        $email = strtolower(trim((string) ($payload['ccustemail'] ?? '')));
 
         return $email === '' ? null : User::whereRaw('LOWER(email) = ?', [$email])->first();
     }
@@ -119,16 +124,6 @@ class JvzooIpnProcessor
         $renewalDays = $product['renewal_days'] ?? null;
         $days = $initialDays > 0 ? $initialDays : (int) ($renewalDays ?? 30);
         $expiresAt = now()->addDays($days);
-
-        // A lower-tier SALE never downgrades a higher-tier account.
-        if ($user && $this->tier($plan->slug) < $this->tier($user->plan?->slug)) {
-            return 'ignored';
-        }
-
-        // A SALE never shortens an existing (longer) expiry.
-        if ($user && $user->subscription_expires_at && $user->subscription_expires_at->gt($expiresAt)) {
-            $expiresAt = $user->subscription_expires_at->copy();
-        }
 
         $attributes = [
             'subscription_plan_id' => $plan->id,
@@ -143,9 +138,7 @@ class JvzooIpnProcessor
         ];
 
         if ($user) {
-            $user->update($attributes);
-
-            return 'processed';
+            return $this->applySale($user, $plan, $attributes, $expiresAt);
         }
 
         $email = strtolower(trim((string) ($payload['ccustemail'] ?? '')));
@@ -162,22 +155,67 @@ class JvzooIpnProcessor
 
         [$firstName, $lastName] = $this->splitName((string) ($payload['ccustname'] ?? ''));
 
-        $user = DB::transaction(function () use ($email, $firstName, $lastName, $attributes) {
-            $user = User::create($attributes + [
-                'first_name' => $firstName,
-                'last_name' => $lastName,
-                'email' => $email,
-                'password' => Hash::make(Str::random(40)),
-            ]);
+        try {
+            $user = DB::transaction(function () use ($email, $firstName, $lastName, $attributes) {
+                $user = User::create($attributes + [
+                    'first_name' => $firstName,
+                    'last_name' => $lastName,
+                    'email' => $email,
+                    'password' => Hash::make(Str::random(40)),
+                ]);
 
-            $user->profile()->create([]);
+                $user->profile()->create([]);
 
-            return $user;
-        });
+                return $user;
+            });
+        } catch (QueryException $e) {
+            if (! $this->isDuplicateEmail($e)) {
+                throw $e;
+            }
+
+            // Concurrent account creation (or the buyer's email was registered
+            // between resolveUser and create): never lose the sale — re-resolve
+            // under a locking read and apply the SALE as an upgrade (P5).
+            $existing = DB::transaction(function () use ($email) {
+                return User::whereRaw('LOWER(email) = ?', [$email])->lockForUpdate()->first();
+            });
+
+            if (! $existing) {
+                throw $e;
+            }
+
+            return $this->applySale($existing, $plan, $attributes, $expiresAt);
+        }
 
         $this->setPasswordLink->send($user);
 
         return 'processed';
+    }
+
+    /**
+     * Apply a SALE to an existing account: a lower-tier SALE never downgrades a
+     * higher tier, and a SALE never shortens an existing (longer) expiry.
+     */
+    private function applySale(User $user, SubscriptionPlan $plan, array $attributes, Carbon $expiresAt): string
+    {
+        if ($this->tier($plan->slug) < $this->tier($user->plan?->slug)) {
+            return 'ignored';
+        }
+
+        if ($user->subscription_expires_at && $user->subscription_expires_at->gt($expiresAt)) {
+            $attributes['subscription_expires_at'] = $user->subscription_expires_at->copy();
+        }
+
+        $user->update($attributes);
+
+        return 'processed';
+    }
+
+    private function isDuplicateEmail(QueryException $e): bool
+    {
+        return (int) ($e->errorInfo[1] ?? 0) === 1062
+            || str_contains($e->getMessage(), 'Duplicate entry')
+            || str_contains($e->getMessage(), 'UNIQUE constraint failed');
     }
 
     private function bill(array $payload, array $product, SubscriptionPlan $plan, ?User $user, string $eventKey, string $type): string
@@ -190,7 +228,10 @@ class JvzooIpnProcessor
 
         if ($renewalDays === null) {
             // A BILL for a product configured as non-rebilling is a config or
-            // product-setup mismatch: flag it instead of silently ignoring it.
+            // product-setup mismatch: flag it, but a PAYING customer must never
+            // be locked out because of the config — renew for the default
+            // period anyway (P4). A rebilling trial product must set
+            // renewal_days = 30 (documented in config/jvzoo.php).
             $this->unfulfilled->record('jvzoo', $eventKey, 'jvzoo_ipn', [
                 'event_type' => $type,
                 'reference' => (string) ($payload['ctransreceipt'] ?? ''),
@@ -198,7 +239,7 @@ class JvzooIpnProcessor
                 'reason' => 'non_rebilling_product',
             ]);
 
-            return 'ignored';
+            $renewalDays = (int) config('jvzoo.default_renewal_days', 30);
         }
 
         if (! $this->isCurrentProduct($user, (string) ($payload['cproditem'] ?? ''), $plan)) {

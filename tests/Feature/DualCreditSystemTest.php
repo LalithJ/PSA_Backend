@@ -254,7 +254,7 @@ class DualCreditSystemTest extends TestCase
     {
         $user = $this->makeUser(monthly: 5, topup: 3, aiMonthly: 100);
         $person = $this->makePerson();
-        $user->update(['subscription_expires_at' => now()->subDay()]);
+        $user->update(['subscription_expires_at' => now()->subDays(5)]);
         $headers = $this->authHeaders($user);
 
         $this->postJson("/api/people/{$person->id}/reveal", ['type' => 'email'], $headers)

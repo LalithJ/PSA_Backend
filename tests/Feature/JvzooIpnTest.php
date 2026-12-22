@@ -353,9 +353,11 @@ class JvzooIpnTest extends TestCase
             'subscription_plan_id' => SubscriptionPlan::where('slug', 'starter')->value('id'),
         ]);
 
+        // P7: cvendthru is trusted only when the buyer's email matches the
+        // account's email (it is a purchase-link parameter a buyer can set).
         $this->postIpn($this->payload([
             'cvendthru' => (string) $user->id,
-            'ccustemail' => 'other-address@example.com',
+            'ccustemail' => 'different@example.com',
             'ctransaction' => 'SALE',
             'ctransreceipt' => 'RCPT-9',
             'ctranstime' => '1700000700',
@@ -365,6 +367,29 @@ class JvzooIpnTest extends TestCase
         $user->refresh();
         $this->assertNotNull($user->subscription_expires_at);
         $this->assertSame('jvzoo', $user->subscription_source);
+    }
+
+    public function test_cvendthru_with_a_different_buyer_email_is_not_trusted(): void
+    {
+        $user = User::create([
+            'first_name' => 'Returning',
+            'last_name' => 'Buyer',
+            'email' => 'owner@example.com',
+            'password' => Hash::make('secret'),
+            'subscription_plan_id' => SubscriptionPlan::where('slug', 'starter')->value('id'),
+        ]);
+
+        $this->postIpn($this->payload([
+            'cvendthru' => (string) $user->id,
+            'ccustemail' => 'someone-else@example.com',
+            'ctransaction' => 'SALE',
+            'ctransreceipt' => 'RCPT-10',
+            'ctranstime' => '1700000800',
+        ]))->assertOk();
+
+        // The id was ignored; the sale created a separate account for the buyer.
+        $this->assertSame(2, User::count());
+        $this->assertNull($user->fresh()->subscription_expires_at, 'cvendthru must not touch another account');
     }
 
     public function test_empty_ipn_secret_returns_500_and_alerts(): void
@@ -543,6 +568,26 @@ class JvzooIpnTest extends TestCase
             'event_kind' => 'set_password_mail',
             'reason' => 'mail_failed',
         ]);
+    }
+
+    public function test_resend_set_password_is_throttled_per_email_address(): void
+    {
+        $this->postIpn($this->payload())->assertOk();
+
+        for ($i = 0; $i < 3; $i++) {
+            $this->postJson('/api/set-password/resend', ['email' => 'jane@example.com'])->assertOk();
+        }
+
+        // 4th request inside the 10-minute window: same enumeration-safe 200,
+        // but nothing is sent (no mail, no new token).
+        \Illuminate\Support\Facades\Mail::shouldReceive('raw')->never();
+
+        $this->postJson('/api/set-password/resend', ['email' => 'jane@example.com'])
+            ->assertOk()
+            ->assertJsonPath('message', 'If that address has an account, a new link has been sent.');
+
+        // A different address is unaffected by the first address's limit.
+        $this->postJson('/api/set-password/resend', ['email' => 'nobody@example.com'])->assertOk();
     }
 
     public function test_set_password_token_lifetime_is_days_not_minutes(): void

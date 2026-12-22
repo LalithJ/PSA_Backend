@@ -14,6 +14,13 @@ return new class extends Migration
 {
     public function up(): void
     {
+        // The schema dump already ships this index (it was dumped after the
+        // index existed, without the matching migrations row), so a fresh
+        // migrate:fresh would otherwise fail with "Duplicate key name" (1061).
+        if (Schema::hasIndex('credit_transactions', 'credit_transactions_reference_id_index')) {
+            return;
+        }
+
         Schema::table('credit_transactions', function (Blueprint $table) {
             $table->rawIndex('reference_id(191)', 'credit_transactions_reference_id_index');
         });

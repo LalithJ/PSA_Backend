@@ -57,6 +57,16 @@ class StripeWebhookController extends Controller
         $sigHeader = $request->header('Stripe-Signature');
         $secret = config('cashier.webhook.secret');
 
+        // Never verify against an empty secret: stripe-php computes the HMAC
+        // with an empty key, so a forged signature would match. Refuse with a
+        // 5xx and alert so Stripe retries once the configuration is fixed (P8).
+        if (trim((string) $secret) === '') {
+            Log::error('Stripe webhook: STRIPE_WEBHOOK_SECRET is not configured; refusing to verify.');
+            $this->unfulfilled->alert('stripe', 'webhook-config', 'webhook', ['reason' => 'missing_webhook_secret']);
+
+            return response()->json(['message' => 'Webhook not configured'], 500);
+        }
+
         try {
             $event = Webhook::constructEvent(
                 $payload,

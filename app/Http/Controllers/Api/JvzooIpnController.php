@@ -93,9 +93,53 @@ class JvzooIpnController extends Controller
         }
 
         if ($inserted !== 1) {
-            return response()->json(['received' => true, 'duplicate' => true]);
+            // Duplicate delivery. A row still `received` after a few minutes
+            // means a previous delivery persisted the payload but died before
+            // processing (crash / timeout): JVZoo's retry must reprocess it,
+            // otherwise the purchase is lost forever. A fresh `received` row is
+            // a concurrent retry — acknowledge as duplicate (P2).
+            $existing = DB::table('jvzoo_ipn_events')->where('event_key', $eventKey)->first();
+            $touchedAt = $existing ? \Illuminate\Support\Carbon::parse($existing->updated_at ?? $existing->created_at) : null;
+            $stale = $existing
+                && $existing->status === 'received'
+                && $touchedAt
+                && $touchedAt->lt(now()->subMinutes(self::STALE_RECEIVED_MINUTES));
+
+            if (! $stale) {
+                return response()->json(['received' => true, 'duplicate' => true]);
+            }
+
+            Log::warning('JVZoo IPN: reprocessing stale received event', [
+                'event_key' => $eventKey,
+                'receipt' => $payload['ctransreceipt'] ?? null,
+                'received_at' => (string) $touchedAt,
+            ]);
+            $this->unfulfilled->alert('jvzoo', 'stale-received:' . $eventKey, 'ipn', [
+                'event_type' => $payload['ctransaction'] ?? null,
+                'reference' => (string) ($payload['ctransreceipt'] ?? ''),
+                'reason' => 'stale_received_event',
+                'metadata' => ['received_at' => (string) $touchedAt],
+            ]);
+
+            $this->processAndRecord($payload, $eventKey);
+
+            return response()->json(['received' => true, 'reprocessed' => true]);
         }
 
+        $this->processAndRecord($payload, $eventKey);
+
+        return response()->json(['received' => true]);
+    }
+
+    /** Minutes a persisted row may stay `received` before a retry reprocesses it. */
+    private const STALE_RECEIVED_MINUTES = 5;
+
+    /**
+     * Process a persisted IPN and record the outcome on its row. A processing
+     * exception is dead-lettered + alerted (the payload is stored for replay).
+     */
+    private function processAndRecord(array $payload, string $eventKey): void
+    {
         try {
             $status = $this->processor->process($payload, $eventKey);
 
@@ -120,7 +164,5 @@ class JvzooIpnController extends Controller
                 'reason' => 'processing_error',
             ]);
         }
-
-        return response()->json(['received' => true]);
     }
 }

@@ -314,7 +314,7 @@ class SearchLimitFeatureTest extends TestCase
     public function test_expired_subscription_blocks_search_but_not_credits_or_plans(): void
     {
         $user = $this->userOn('starter');
-        $user->update(['subscription_expires_at' => now()->subDay()]);
+        $user->update(['subscription_expires_at' => now()->subDays(5)]);
         $this->seedPeople(2);
 
         $this->search($user)

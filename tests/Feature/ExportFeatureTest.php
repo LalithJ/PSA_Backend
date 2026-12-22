@@ -136,7 +136,7 @@ class ExportFeatureTest extends TestCase
     {
         $owner = $this->makeUser();
         $export = $this->makeExport($owner);
-        $owner->update(['subscription_expires_at' => now()->subDay()]);
+        $owner->update(['subscription_expires_at' => now()->subDays(5)]);
 
         $this->actingAs($owner, 'sanctum')
             ->postJson('/api/exports', $this->exportPayload())
