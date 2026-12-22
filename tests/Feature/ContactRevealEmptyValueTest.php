@@ -240,4 +240,66 @@ class ContactRevealEmptyValueTest extends TestCase
         $this->assertSame(1, RevealedContact::count());
         $this->assertSame(0, EmailScraperJob::count());
     }
+
+    /**
+     * Discovery -> finalize: the 202 job trigger itself charges nothing; once
+     * the discovered email is on the person, the finalize reveal call charges
+     * exactly one credit and records the ledger + reveal rows.
+     */
+    public function test_discovery_finalize_charges_one_credit_when_the_email_is_now_present(): void
+    {
+        $user = $this->makeUser(5);
+        $person = $this->makePerson(null, null);
+        $headers = $this->authHeaders($user);
+
+        // 1. Discovery trigger: job created, no charge, no value returned.
+        $this->postJson("/api/people/{$person->id}/reveal", ['type' => 'email'], $headers)
+            ->assertStatus(202)
+            ->assertJsonPath('type', 'scraper_triggered')
+            ->assertJsonMissingPath('value');
+
+        $user->refresh();
+        $this->assertSame(5, $user->reveal_monthly_credits, 'discovery trigger must not charge');
+        $this->assertSame(0, RevealedContact::count());
+        $this->assertSame(1, EmailScraperJob::count());
+
+        // 2. The background scraper stores the found email on the person.
+        $person->update(['email' => json_encode(['found@acme.com'])]);
+
+        // 3. Finalize (same endpoint, now the value exists): charges one credit.
+        $this->postJson("/api/people/{$person->id}/reveal", ['type' => 'email'], $headers)
+            ->assertStatus(200)
+            ->assertJsonPath('status', 'success')
+            ->assertJsonPath('value', json_encode(['found@acme.com']));
+
+        $user->refresh();
+        $this->assertSame(4, $user->reveal_monthly_credits, 'finalize must charge exactly one credit');
+        $this->assertSame(1, RevealedContact::count());
+        $this->assertSame(1, EmailScraperJob::count(), 'finalize must not spawn a second job');
+        $this->assertDatabaseHas('credit_transactions', [
+            'user_id' => $user->id,
+            'amount' => -1,
+            'type' => 'reveal_credit_deduction',
+            'reference_id' => $person->id,
+        ]);
+    }
+
+    /**
+     * A discovery job that found nothing (person still empty) must not charge
+     * on the finalize call either; it re-enters discovery and returns 202.
+     */
+    public function test_finalize_with_still_empty_email_charges_nothing(): void
+    {
+        $user = $this->makeUser(5);
+        $person = $this->makePerson(null, null);
+        $headers = $this->authHeaders($user);
+
+        $this->postJson("/api/people/{$person->id}/reveal", ['type' => 'email'], $headers)->assertStatus(202);
+        $this->postJson("/api/people/{$person->id}/reveal", ['type' => 'email'], $headers)->assertStatus(202);
+
+        $user->refresh();
+        $this->assertSame(5, $user->reveal_monthly_credits);
+        $this->assertSame(0, RevealedContact::count());
+        $this->assertSame(1, EmailScraperJob::count(), 'the in-flight job is reused, not duplicated');
+    }
 }
