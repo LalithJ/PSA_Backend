@@ -511,7 +511,7 @@ class JvzooIpnTest extends TestCase
         $user = User::where('email', 'jane@example.com')->firstOrFail();
         $this->assertTrue($user->subscription_expires_at->between(now()->addDays(7)->subMinute(), now()->addDays(7)->addMinute()));
 
-        // The separate $9/month product is bought after the trial.
+        // The separate $15/month product is bought after the trial.
         $this->postIpn($this->payload([
             'ctransaction' => 'SALE',
             'cproditem' => '112',
@@ -654,6 +654,13 @@ class JvzooIpnTest extends TestCase
         $this->assertSame('starter', $user->plan->slug);
         $this->assertSame('463081', $user->subscription_product_id);
         $this->assertTrue($user->subscription_expires_at->between(now()->addDays(7)->subMinute(), now()->addDays(7)->addMinute()));
+
+        // Account page price source: the profile subscription block reads the
+        // configured product price ($15), never the raw ctransamount.
+        $this->actingAs($user, 'sanctum')->getJson('/api/user/profile')
+            ->assertOk()
+            ->assertJsonPath('subscription.price', 15)
+            ->assertJsonPath('plan.slug', 'starter');
 
         // BILL: rebill extends by 30 days and resets the monthly credits.
         $user->update(['reveal_monthly_credits' => 5, 'ai_gen_monthly_credits' => 1]);
