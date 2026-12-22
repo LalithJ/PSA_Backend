@@ -35,10 +35,10 @@ class PeopleController extends Controller
     public function search(Request $request): JsonResponse
     {
         $validated = $request->validate([
-            'name' => 'nullable|string',
-            'company' => 'nullable|string',
-            'title' => 'nullable|string',
-            'location' => 'nullable|string',
+            'name' => 'nullable|string|max:255',
+            'company' => 'nullable|string|max:255',
+            'title' => 'nullable|string|max:255',
+            'location' => 'nullable|string|max:255',
             'allowAdvanceSearch' => 'boolean'
         ]);
 
@@ -47,6 +47,19 @@ class PeopleController extends Controller
         $company = trim($validated['company'] ?? '');
         $title = trim($validated['title'] ?? '');
         $location = trim($validated['location'] ?? '');
+
+        // S2: wildcard-only filters (e.g. '%%%', '___') are not real search terms.
+        // After stripping %/_/whitespace nothing remains -> reject before any
+        // paid external SearchJob can be triggered.
+        foreach (['name' => $name, 'company' => $company, 'title' => $title, 'location' => $location] as $value) {
+            if ($value !== '' && trim(str_replace(['%', '_'], '', $value)) === '') {
+                return response()->json([
+                    'success' => false,
+                    'type' => 'invalid_search',
+                    'message' => 'Please enter a real search term (wildcards alone are not allowed).'
+                ], 422);
+            }
+        }
 
         /**
          * 🚫 1. Block completely empty search
@@ -63,9 +76,9 @@ class PeopleController extends Controller
          * 🚫 2. Block ultra-broad queries
          * (no name + no company + weak title + weak location)
          */
-        $isWeakTitle = strlen($title) > 0 && strlen($title) < 4;
-        $isWeakLocation = strlen($location) > 0
-            && strlen($location) < 3
+        $isWeakTitle = mb_strlen($title) > 0 && mb_strlen($title) < 4;
+        $isWeakLocation = mb_strlen($location) > 0
+            && mb_strlen($location) < 3
             && ! $this->isKnownShortLocation($location);
 
         if (
@@ -85,7 +98,7 @@ class PeopleController extends Controller
          * ⚠️ 3. Special case: location-only must be meaningful
          */
         if ($name === '' && $company === '' && $title === '' && $location !== '') {
-            if (strlen($location) < 3 && ! $this->isKnownShortLocation($location)) {
+            if (mb_strlen($location) < 3 && ! $this->isKnownShortLocation($location)) {
                 return response()->json([
                     'success' => false,
                     'type' => 'invalid_search',
@@ -187,7 +200,8 @@ class PeopleController extends Controller
             $query = $this->buildLocationQuery($query, $searchLocation);
         }
 
-        $people = $query->limit($this->maxResultsPerQuery($user))->get();
+        // S6: deterministic order before the result cap.
+        $people = $query->orderBy('id')->limit($this->maxResultsPerQuery($user))->get();
         if ($people->isEmpty()) {
             return null;
         }
@@ -382,14 +396,30 @@ class PeopleController extends Controller
             $ukRegions = ['england', 'scotland', 'wales', 'northern ireland'];
         }
 
+        // S3: US / USA / United States are symmetric aliases (like UK).
+        $isUnitedStates = in_array('united states', $terms, true);
+
+        if ($isUnitedStates) {
+            $terms = array_merge($terms, ['us', 'usa', 'united states of america']);
+        }
+
+        // ISO-2 country_code match ONLY for the country interpretation (e.g. 'in'
+        // -> Indiana OR India OR country_code='IN'); a US state name never maps
+        // to a country code because normalizeLocation() leaves state names alone.
+        $countryCodes = $this->countryCodesFor($normalizedCountry);
+
         $terms = array_unique(array_filter(array_map(
             static fn (string $term): string => mb_strtolower(trim($term)),
             $terms
         )));
 
-        return $query->where(function ($locationQuery) use ($terms, $ukRegions, $isUnitedKingdom, $stateName, $column) {
+        return $query->where(function ($locationQuery) use ($terms, $ukRegions, $isUnitedKingdom, $isUnitedStates, $countryCodes, $stateName, $column) {
             foreach ($terms as $term) {
                 $this->whereLocationComponent($locationQuery, $column, $term);
+            }
+
+            if (! empty($countryCodes)) {
+                $locationQuery->orWhereIn(\DB::raw('UPPER(country_code)'), $countryCodes);
             }
 
             foreach ($ukRegions as $region) {
@@ -410,6 +440,46 @@ class PeopleController extends Controller
                 $locationQuery->orWhereIn(\DB::raw('UPPER(country_code)'), ['GB', 'UK', 'GBR']);
             }
         });
+    }
+
+    /**
+     * ISO-2/ISO-3 country codes for a canonical country name (country
+     * interpretation only). Used for the UPPER(country_code) match in S3.
+     */
+    private function countryCodesFor(?string $countryName): array
+    {
+        if (! $countryName) {
+            return [];
+        }
+
+        $map = [
+            'united states' => ['US', 'USA'],
+            'united kingdom' => ['GB', 'UK', 'GBR'],
+            'canada' => ['CA'],
+            'australia' => ['AU'],
+            'sri lanka' => ['LK'],
+            'india' => ['IN'],
+            'germany' => ['DE'],
+            'france' => ['FR'],
+            'netherlands' => ['NL'],
+            'united arab emirates' => ['AE'],
+            'singapore' => ['SG'],
+            'pakistan' => ['PK'],
+            'bangladesh' => ['BD'],
+            'thailand' => ['TH'],
+            'nigeria' => ['NG'],
+            'egypt' => ['EG'],
+            'peru' => ['PE'],
+            'chile' => ['CL'],
+            'colombia' => ['CO'],
+            'vietnam' => ['VN'],
+            'greece' => ['GR'],
+            'hungary' => ['HU'],
+            'romania' => ['RO'],
+            'ukraine' => ['UA'],
+        ];
+
+        return $map[$countryName] ?? [];
     }
 
     /**
@@ -558,6 +628,7 @@ class PeopleController extends Controller
             'us' => 'united states',
             'usa' => 'united states',
             'united states' => 'united states',
+            'united states of america' => 'united states',
 
             // Spain
             'es' => 'spain',
@@ -893,6 +964,7 @@ class PeopleController extends Controller
         $contacts = $user->myContacts()
             ->with('person')
             ->orderByDesc('created_at')
+            ->orderByDesc('id')
             ->limit(500)
             ->get();
 

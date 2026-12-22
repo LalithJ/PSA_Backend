@@ -106,4 +106,37 @@ class OurScraperProviderTest extends TestCase
                 && $req->method() === 'POST';
         });
     }
+
+    // ---- P1: parity with PythonProviderServiceClient -------------------------
+
+    public function test_status_404_throws_provider_job_not_found(): void
+    {
+        Http::fake([
+            'http://127.0.0.1:9800/internal/scraper-searches/ref-404' => Http::response(['error' => 'not_found'], 404),
+        ]);
+
+        $this->expectException(\App\Services\SearchJobs\ProviderJobNotFoundException::class);
+
+        (new OurScraperProvider())->status('ref-404');
+    }
+
+    public function test_results_404_throws_provider_job_not_found(): void
+    {
+        Http::fake([
+            'http://127.0.0.1:9800/internal/scraper-searches/ref-404/results' => Http::response(['error' => 'not_found'], 404),
+        ]);
+
+        $this->expectException(\App\Services\SearchJobs\ProviderJobNotFoundException::class);
+
+        (new OurScraperProvider())->results('ref-404');
+    }
+
+    public function test_results_409_returns_empty_array(): void
+    {
+        Http::fake([
+            'http://127.0.0.1:9800/internal/scraper-searches/ref-409/results' => Http::response(['error' => 'not_ready'], 409),
+        ]);
+
+        $this->assertSame([], (new OurScraperProvider())->results('ref-409'));
+    }
 }

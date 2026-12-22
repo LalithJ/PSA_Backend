@@ -448,4 +448,41 @@ class SearchJobServiceDedupTest extends TestCase
         $this->assertSame(1, SearchJob::count());
         $this->assertSame(1, $calls);
     }
+
+    /**
+     * P2: start() without a providerReference is a failed start. H2 cleanup must
+     * delete the orphan job + attempt and must NOT leave a permanent fingerprint
+     * that would make a retry reuse the dead job forever.
+     */
+    public function test_start_without_provider_reference_cleans_up_and_does_not_poison_dedup(): void
+    {
+        $u = $this->makeUser('noref@example.com');
+
+        $noRef = new class implements SearchProviderContract {
+            public function start(array $criteria, string $idempotencyKey): array
+            {
+                return ['state' => 'queued']; // no providerReference
+            }
+            public function status(string $ref): array { return ['state' => 'pending']; }
+            public function results(string $ref): array { return []; }
+            public function acknowledge(string $ref): array { return []; }
+        };
+
+        try {
+            (new SearchJobService($noRef))->findOrCreate($u, ['name' => 'No Ref']);
+            $this->fail('expected RuntimeException for missing providerReference');
+        } catch (\RuntimeException $e) {
+            $this->assertStringContainsString('providerReference', $e->getMessage());
+        }
+
+        $this->assertSame(0, SearchJob::count(), 'orphan job must be deleted');
+        $this->assertSame(0, SearchProviderAttempt::count(), 'orphan attempt must be deleted');
+
+        // Dedup is not poisoned: the same query can be created again.
+        $calls = 0;
+        $result = (new SearchJobService($this->spyProvider($calls)))->findOrCreate($u, ['name' => 'No Ref']);
+        $this->assertFalse($result['reused']);
+        $this->assertSame(1, SearchJob::count());
+        $this->assertSame(1, $calls);
+    }
 }

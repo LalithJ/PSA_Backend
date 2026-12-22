@@ -28,27 +28,21 @@ use Illuminate\Support\Str;
          $person = Person::findOrFail($personId);
          $contactValue = $person->{$type};
          $cost = 1;
- 
-         $totalCredits = $user->reveal_monthly_credits + $user->reveal_topup_credits;
- 
-         // If contact exists already in DB
-         if ($this->hasContactValue($person, $type)) {
- 
-             $actualCost = $cost;
- 
-             if ($totalCredits < $actualCost) {
-                 return $this->insufficientCreditsResponse($totalCredits, $actualCost);
-             }
- 
-             return $this->processReveal($user->id, $person, $type, $actualCost, $contactValue);
-         }
- 
-         // No data yet → discovery flow
-         if ($totalCredits < $cost) {
-             return $this->insufficientCreditsResponse($totalCredits, $cost);
-         }
 
-       return $this->processDiscovery($user->id, $person, $type, $cost);
+        // R4/R5: no credit pre-check here. A zero-credit user must still be able
+        // to (a) re-read an already-revealed contact, (b) capture an active hold
+        // after discovery completes, and (c) retry discovery and get the existing
+        // in-flight jobUuid (202). Every credit check lives inside
+        // processReveal()/processDiscovery(), AFTER the alreadyRevealed, hold and
+        // existing-job checks under the user row lock.
+
+        // If contact exists already in DB
+        if ($this->hasContactValue($person, $type)) {
+            return $this->processReveal($user->id, $person, $type, $cost, $contactValue);
+        }
+
+        // No data yet -> discovery flow
+        return $this->processDiscovery($user->id, $person, $type, $cost);
      }
  
      /**

@@ -464,4 +464,159 @@ class SearchJobRealtimePollTest extends TestCase
         // The reference is stored on the ATTEMPT, not on search_jobs.
         $this->assertFalse(\Illuminate\Support\Facades\Schema::hasColumn('search_jobs', 'provider_reference'));
     }
+
+    // ---- P4: null provider_reference grace window --------------------------
+
+    public function test_fresh_job_without_provider_reference_stays_running(): void
+    {
+        $user = $this->user();
+        $job = $this->makeJob($user, SearchJob::STATUS_RUNNING, 0);
+        SearchProviderAttempt::where('search_job_uuid', $job->uuid)->update(['provider_reference' => null]);
+
+        $provider = $this->fakeProvider(['status' => ['state' => 'pending']]);
+        $importerCalls = 0;
+        $runner = new SearchJobRunner($provider, $this->fakeImporter($importerCalls));
+
+        $out = $runner->runJob($job->uuid);
+
+        $this->assertSame('awaiting_provider_ref', $out['note'] ?? null);
+        $this->assertSame(SearchJob::STATUS_RUNNING, $job->fresh()->status);
+        $this->assertSame('running', SearchProviderAttempt::where('search_job_uuid', $job->uuid)->first()->status);
+    }
+
+    public function test_old_job_without_provider_reference_fails_job_and_attempt(): void
+    {
+        $user = $this->user();
+        $job = $this->makeJob($user, SearchJob::STATUS_RUNNING, 0);
+        SearchProviderAttempt::where('search_job_uuid', $job->uuid)->update(['provider_reference' => null]);
+        SearchJob::whereKey($job->uuid)->update(['created_at' => now()->subMinutes(5), 'started_at' => now()->subMinutes(5)]);
+
+        $provider = $this->fakeProvider(['status' => ['state' => 'pending']]);
+        $importerCalls = 0;
+        $runner = new SearchJobRunner($provider, $this->fakeImporter($importerCalls));
+
+        $out = $runner->runJob($job->uuid);
+
+        $this->assertSame(SearchJob::STATUS_FAILED, $out['status']);
+        $job->refresh();
+        $this->assertSame(SearchJob::STATUS_FAILED, $job->status);
+        $this->assertNull($job->active_fingerprint);
+
+        $attempt = SearchProviderAttempt::where('search_job_uuid', $job->uuid)->first();
+        $this->assertSame('failed', $attempt->status);
+        $this->assertSame('failed', $attempt->outcome);
+    }
+
+    // ---- P5: stale job age fence -------------------------------------------
+
+    public function test_stale_in_flight_job_is_failed_and_fingerprint_released(): void
+    {
+        config(['searchjobs.stale_job_age_seconds' => 60]);
+
+        $user = $this->user();
+        $job = $this->makeJob($user, SearchJob::STATUS_RUNNING, 10);
+        SearchJob::whereKey($job->uuid)->update(['started_at' => now()->subMinutes(10)]);
+
+        $provider = $this->fakeProvider(['status' => ['state' => 'processing', 'progress' => 50]]);
+        $importerCalls = 0;
+        $runner = new SearchJobRunner($provider, $this->fakeImporter($importerCalls));
+
+        $out = $runner->runJob($job->uuid);
+
+        $this->assertSame(SearchJob::STATUS_FAILED, $out['status']);
+        $this->assertSame('stale_job', $out['error'] ?? null);
+
+        $job->refresh();
+        $this->assertSame(SearchJob::STATUS_FAILED, $job->status);
+        $this->assertNull($job->active_fingerprint);
+
+        $attempt = SearchProviderAttempt::where('search_job_uuid', $job->uuid)->first();
+        $this->assertSame('failed', $attempt->status);
+        $this->assertSame('failed', $attempt->outcome);
+    }
+
+    public function test_fresh_in_flight_job_is_not_fenced_by_stale_age(): void
+    {
+        config(['searchjobs.stale_job_age_seconds' => 3600]);
+
+        $user = $this->user();
+        $job = $this->makeJob($user, SearchJob::STATUS_RUNNING, 10);
+
+        $provider = $this->fakeProvider(['status' => ['state' => 'processing', 'progress' => 55]]);
+        $importerCalls = 0;
+        $runner = new SearchJobRunner($provider, $this->fakeImporter($importerCalls));
+
+        $runner->runJob($job->uuid);
+
+        $job->refresh();
+        $this->assertSame(SearchJob::STATUS_RUNNING, $job->status);
+        $this->assertSame(55, (int) $job->progress);
+    }
+
+    // ---- P7/P8: search-jobs:run command robustness --------------------------
+
+    public function test_search_jobs_run_command_continues_after_one_job_throws(): void
+    {
+        $user = $this->user();
+        $a = $this->makeJob($user, SearchJob::STATUS_RUNNING, 0);
+        $b = $this->makeJob($user, SearchJob::STATUS_RUNNING, 0);
+
+        $calls = new \ArrayObject();
+        $provider = $this->fakeProvider(['status' => ['state' => 'pending']]);
+        $runner = new class($provider, $calls) extends SearchJobRunner {
+            public function __construct($provider, public \ArrayObject $calls)
+            {
+                parent::__construct($provider, new class extends PromotedDataImporter {
+                    public function importResults(array $records): int { return 0; }
+                });
+            }
+
+            public function runJob(string $searchJobUuid): array
+            {
+                $this->calls[] = $searchJobUuid;
+
+                if (count($this->calls) === 1) {
+                    throw new \RuntimeException('boom: first job fails');
+                }
+
+                return ['uuid' => $searchJobUuid, 'status' => SearchJob::STATUS_RUNNING];
+            }
+        };
+
+        $this->app->instance(SearchJobRunner::class, $runner);
+
+        $this->artisan('search-jobs:run')->assertExitCode(0);
+
+        $this->assertCount(2, $calls->getArrayCopy(), 'the second job must still be processed after the first throws');
+    }
+
+    public function test_search_jobs_run_command_clamps_limit(): void
+    {
+        $user = $this->user();
+        $this->makeJob($user, SearchJob::STATUS_RUNNING, 0);
+
+        $calls = new \ArrayObject();
+        $provider = $this->fakeProvider(['status' => ['state' => 'pending']]);
+        $runner = new class($provider, $calls) extends SearchJobRunner {
+            public function __construct($provider, public \ArrayObject $calls)
+            {
+                parent::__construct($provider, new class extends PromotedDataImporter {
+                    public function importResults(array $records): int { return 0; }
+                });
+            }
+
+            public function runJob(string $searchJobUuid): array
+            {
+                $this->calls[] = $searchJobUuid;
+
+                return ['uuid' => $searchJobUuid, 'status' => SearchJob::STATUS_RUNNING];
+            }
+        };
+
+        $this->app->instance(SearchJobRunner::class, $runner);
+
+        // --limit=0 must clamp to 1 (not process zero jobs).
+        $this->artisan('search-jobs:run', ['--limit' => 0])->assertExitCode(0);
+        $this->assertCount(1, $calls->getArrayCopy());
+    }
 }

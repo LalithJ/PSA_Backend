@@ -384,13 +384,14 @@ class SearchLimitFeatureTest extends TestCase
         $user = $this->userOn('starter');
         $this->seedPeople(5);
 
+        // S2: wildcard-only filters are rejected outright (no paid external search).
         $this->search($user, ['company' => '', 'name' => '%'])
-            ->assertOk()
-            ->assertJsonPath('type', 'no_results');
+            ->assertStatus(422)
+            ->assertJsonPath('type', 'invalid_search');
 
         $this->search($user, ['company' => '', 'name' => '_'])
-            ->assertOk()
-            ->assertJsonPath('type', 'no_results');
+            ->assertStatus(422)
+            ->assertJsonPath('type', 'invalid_search');
 
         // A literal '%' inside a real name still matches.
         Person::create([
@@ -515,5 +516,114 @@ class SearchLimitFeatureTest extends TestCase
         $this->search($user, ['company' => '', 'location' => 'de'])
             ->assertOk()
             ->assertJsonCount(2, 'results');
+    }
+
+    // ---- S3: US aliases + country_code matching -----------------------------
+
+    public function test_usa_and_united_states_match_each_other_and_country_code(): void
+    {
+        $user = $this->userOn('starter');
+
+        Person::create([
+            'id' => 'person-us-austin',
+            'first_name' => 'Austin',
+            'last_name' => 'Resident',
+            'company' => 'Acme Ltd',
+            'position' => 'Engineer',
+            'location' => 'Austin, TX, US',
+            'country_code' => 'US',
+        ]);
+
+        foreach (['usa', 'united states', 'us', 'United States of America'] as $q) {
+            $this->search($user, ['company' => '', 'location' => $q])
+                ->assertOk()
+                ->assertJsonCount(1, 'results')
+                ->assertJsonPath('results.0.id', 'person-us-austin');
+        }
+    }
+
+    public function test_india_and_in_match_country_code(): void
+    {
+        $user = $this->userOn('starter');
+
+        Person::create([
+            'id' => 'person-in-mumbai',
+            'first_name' => 'Mumbai',
+            'last_name' => 'Resident',
+            'company' => 'Acme Ltd',
+            'position' => 'Engineer',
+            'location' => 'Mumbai',
+            'country_code' => 'IN',
+        ]);
+
+        foreach (['india', 'in', 'IN'] as $q) {
+            $this->search($user, ['company' => '', 'location' => $q])
+                ->assertOk()
+                ->assertJsonCount(1, 'results')
+                ->assertJsonPath('results.0.id', 'person-in-mumbai');
+        }
+    }
+
+    // ---- S6: deterministic ordering ----------------------------------------
+
+    public function test_local_search_is_deterministic_ordered_by_id(): void
+    {
+        $user = $this->userOn('starter');
+
+        foreach (['p-c', 'p-a', 'p-b'] as $id) {
+            Person::create([
+                'id' => $id,
+                'first_name' => 'Same',
+                'last_name' => 'Second',
+                'company' => 'Acme Ltd',
+                'position' => 'Engineer',
+                'location' => 'Colombo',
+            ]);
+        }
+
+        $response = $this->search($user)->assertOk();
+        $ids = array_column($response->json('results'), 'id');
+        $sorted = $ids;
+        sort($sorted);
+        $this->assertSame($sorted, $ids, 'results must be ordered deterministically by id');
+    }
+
+    // ---- S10: filter length validation -------------------------------------
+
+    public function test_filters_longer_than_255_characters_are_rejected(): void
+    {
+        $user = $this->userOn('starter');
+        $tooLong = str_repeat('a', 256);
+
+        foreach (['name', 'company', 'title', 'location'] as $field) {
+            $this->search($user, [$field => $tooLong, 'company' => $field === 'company' ? $tooLong : 'Acme'])
+                ->assertStatus(422)
+                ->assertJsonValidationErrors($field);
+        }
+    }
+
+    // ---- S1: multibyte-safe weak-title check -------------------------------
+
+    public function test_multibyte_weak_title_is_treated_as_weak(): void
+    {
+        $user = $this->userOn('starter');
+
+        // 3 multibyte chars = 6 bytes: strlen() would call it strong (>=4).
+        $this->search($user, ['company' => '', 'name' => '', 'title' => 'ééé', 'location' => ''])
+            ->assertStatus(422)
+            ->assertJsonPath('type', 'invalid_search');
+    }
+
+    // ---- S2: wildcard-only filters -----------------------------------------
+
+    public function test_wildcard_only_filters_are_rejected(): void
+    {
+        $user = $this->userOn('starter');
+
+        foreach (['%%%', '___', ' % _ '] as $wild) {
+            $this->search($user, ['company' => $wild, 'allowAdvanceSearch' => true])
+                ->assertStatus(422)
+                ->assertJsonPath('type', 'invalid_search');
+        }
     }
 }

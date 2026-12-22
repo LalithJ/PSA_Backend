@@ -59,11 +59,110 @@ class SearchJobRunner
 
         [$ref, $attempt] = $this->referenceAndAttempt($job);
         if (! $ref) {
-            $this->finish($job, SearchJob::STATUS_FAILED, 'No provider reference recorded');
-            return ['uuid' => $searchJobUuid, 'status' => SearchJob::STATUS_FAILED, 'error' => 'no_provider_ref'];
+            return $this->handleMissingReference($job, $attempt);
         }
 
         return $this->advanceOrFinalize($job, $attempt, $ref);
+    }
+
+    /**
+     * P4: a brand-new job may not have its provider_reference yet while
+     * provider->start() is still in flight (the attempt row is written before
+     * the HTTP call returns). Give it a grace window instead of failing it
+     * immediately; past the grace window fail the job AND its attempt under a
+     * short row lock (re-checking terminal + null ref).
+     */
+    protected function handleMissingReference(SearchJob $job, ?SearchProviderAttempt $attempt): array
+    {
+        $grace = (int) config('searchjobs.provider_service_timeout', 15) + 30;
+        $ageBase = $job->started_at ?? $job->created_at;
+
+        if ($ageBase && $ageBase->copy()->addSeconds($grace)->isFuture()) {
+            return ['uuid' => $job->uuid, 'status' => $job->status, 'note' => 'awaiting_provider_ref'];
+        }
+
+        $failed = DB::transaction(function () use ($job) {
+            /** @var SearchJob|null $locked */
+            $locked = SearchJob::query()->where('uuid', $job->uuid)->lockForUpdate()->first();
+
+            if (! $locked || $locked->isTerminal()) {
+                return false;
+            }
+
+            $latest = $locked->attempts()->reorder('sequence', 'desc')->first();
+
+            if ($latest?->provider_reference) {
+                return false;
+            }
+
+            $this->finish($locked, SearchJob::STATUS_FAILED, 'No provider reference recorded');
+
+            $latest?->update([
+                'status' => 'failed',
+                'outcome' => 'failed',
+                'error_message' => 'No provider reference recorded',
+                'completed_at' => now(),
+            ]);
+
+            return true;
+        });
+
+        if (! $failed) {
+            $job->refresh();
+
+            return ['uuid' => $job->uuid, 'status' => $job->status, 'note' => 'awaiting_provider_ref'];
+        }
+
+        return ['uuid' => $job->uuid, 'status' => SearchJob::STATUS_FAILED, 'error' => 'no_provider_ref'];
+    }
+
+    /**
+     * P5: fence an in-flight job whose age exceeds stale_job_age_seconds
+     * (when > 0). Fails the job and its latest attempt and releases the
+     * active_fingerprint (via finish()).
+     */
+    protected function failIfStale(SearchJob $job, ?SearchProviderAttempt $attempt): ?array
+    {
+        $staleAge = (int) config('searchjobs.stale_job_age_seconds', 0);
+
+        if ($staleAge <= 0) {
+            return null;
+        }
+
+        $ageBase = $job->started_at ?? $job->created_at;
+
+        if (! $ageBase || ! $ageBase->copy()->addSeconds($staleAge)->isPast()) {
+            return null;
+        }
+
+        $failed = DB::transaction(function () use ($job) {
+            /** @var SearchJob|null $locked */
+            $locked = SearchJob::query()->where('uuid', $job->uuid)->lockForUpdate()->first();
+
+            if (! $locked || $locked->isTerminal()) {
+                return false;
+            }
+
+            $this->finish($locked, SearchJob::STATUS_FAILED, 'Search job timed out');
+
+            $latest = $locked->attempts()->reorder('sequence', 'desc')->first();
+            $latest?->update([
+                'status' => 'failed',
+                'outcome' => 'failed',
+                'error_message' => 'Search job timed out',
+                'completed_at' => now(),
+            ]);
+
+            return true;
+        });
+
+        if (! $failed) {
+            $job->refresh();
+
+            return ['uuid' => $job->uuid, 'status' => $job->status];
+        }
+
+        return ['uuid' => $job->uuid, 'status' => SearchJob::STATUS_FAILED, 'error' => 'stale_job'];
     }
 
     /**
@@ -107,6 +206,12 @@ class SearchJobRunner
      */
     protected function advanceOrFinalize(SearchJob $job, ?SearchProviderAttempt $attempt, string $ref): array
     {
+        $stale = $this->failIfStale($job, $attempt);
+
+        if ($stale !== null) {
+            return $stale;
+        }
+
         try {
             $status = $this->provider->status($ref);
         } catch (ProviderJobNotFoundException $e) {

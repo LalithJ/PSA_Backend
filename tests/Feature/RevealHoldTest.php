@@ -448,4 +448,110 @@ class RevealHoldTest extends TestCase
 
         $this->reveal($user, $person)->assertStatus(500);
     }
+
+    // ---- R4/R5: zero-credit users can still read / capture / retry ----------
+
+    public function test_zero_credit_user_can_reread_an_already_revealed_contact(): void
+    {
+        $user = $this->makeUser(1);
+        $person = $this->makePerson(json_encode(['john@acme.com']));
+
+        $this->reveal($user, $person)->assertStatus(200); // spends the only credit
+        $this->assertSame(0, (int) $user->fresh()->reveal_monthly_credits);
+
+        $this->reveal($user, $person)->assertStatus(200)
+            ->assertJsonPath('status', 'success')
+            ->assertJsonPath('message', 'Contact already revealed.')
+            ->assertJsonPath('value', json_encode(['john@acme.com']));
+
+        $this->assertSame(1, RevealedContact::count());
+    }
+
+    public function test_zero_credit_user_can_capture_an_active_hold(): void
+    {
+        $user = $this->makeUser(1);
+        $person = $this->makePerson();
+
+        $this->reveal($user, $person)->assertStatus(202); // 1 credit held -> balance 0
+        $this->assertSame(0, (int) $user->fresh()->reveal_monthly_credits);
+
+        $person->update(['email' => json_encode(['found@acme.com'])]);
+        EmailScraperJob::query()->update(['status' => 'completed']);
+
+        $this->reveal($user, $person)->assertStatus(200)->assertJsonPath('status', 'success');
+
+        $this->assertSame('captured', CreditHold::firstOrFail()->status);
+        $this->assertSame(1, RevealedContact::count());
+        $this->assertSame(0, (int) $user->fresh()->reveal_monthly_credits);
+    }
+
+    public function test_zero_credit_retry_returns_the_existing_in_flight_job(): void
+    {
+        $user = $this->makeUser(1);
+        $person = $this->makePerson();
+
+        $jobUuid = $this->reveal($user, $person)->assertStatus(202)->json('jobUuid');
+        $this->assertSame(0, (int) $user->fresh()->reveal_monthly_credits);
+
+        $this->reveal($user, $person)->assertStatus(202)
+            ->assertJsonPath('jobUuid', $jobUuid)
+            ->assertJsonPath('message', 'Job already in progress.');
+
+        $this->assertSame(1, EmailScraperJob::count());
+        $this->assertSame(1, CreditHold::count());
+    }
+
+    // ---- R3: reconciler isolation + priority --------------------------------
+
+    public function test_reconcile_continues_after_one_failing_hold(): void
+    {
+        $user = $this->makeUser(10);
+        $p1 = $this->makePerson();
+        $p2 = $this->makePerson();
+
+        $this->reveal($user, $p1)->assertStatus(202);
+        $this->reveal($user, $p2)->assertStatus(202);
+        EmailScraperJob::query()->update(['status' => 'failed']);
+
+        // First releaseHold call throws; the second must still reconcile.
+        $this->app->instance(\App\Services\CreditService::class, new class extends \App\Services\CreditService {
+            private int $calls = 0;
+
+            public function releaseHold(\App\Models\CreditHold $hold, string $reason): ?\App\Models\CreditTransaction
+            {
+                $this->calls++;
+
+                if ($this->calls === 1) {
+                    throw new \RuntimeException('boom: first hold fails');
+                }
+
+                return parent::releaseHold($hold, $reason);
+            }
+        });
+
+        $this->artisan('email-scraper:reconcile')->assertExitCode(0);
+
+        $this->assertSame(1, CreditHold::where('status', 'released')->count());
+        $this->assertSame(1, CreditHold::where('status', 'held')->count());
+    }
+
+    public function test_reconcile_prioritizes_terminal_jobs_over_fresh_pending_holds(): void
+    {
+        $user = $this->makeUser(10);
+        $pFresh = $this->makePerson();
+        $pDone = $this->makePerson();
+
+        $this->reveal($user, $pFresh)->assertStatus(202); // hold id 1, job pending
+        $this->reveal($user, $pDone)->assertStatus(202);  // hold id 2, job failed
+
+        EmailScraperJob::where('search_params->person_id', $pDone->id)->update(['status' => 'failed']);
+
+        $this->artisan('email-scraper:reconcile', ['--limit' => 1])->assertExitCode(0);
+
+        $doneJob = EmailScraperJob::where('search_params->person_id', $pDone->id)->firstOrFail();
+        $freshJob = EmailScraperJob::where('search_params->person_id', $pFresh->id)->firstOrFail();
+
+        $this->assertSame('released', CreditHold::where('holdable_id', $doneJob->id)->value('status'));
+        $this->assertSame('held', CreditHold::where('holdable_id', $freshJob->id)->value('status'));
+    }
 }
