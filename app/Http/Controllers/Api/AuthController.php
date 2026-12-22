@@ -93,6 +93,9 @@ class AuthController extends Controller
             $data,
             function ($user, $password) {
                 $user->forceFill(['password' => \Illuminate\Support\Facades\Hash::make($password)])->save();
+
+                // U8: a password reset invalidates every existing Sanctum token.
+                $user->tokens()->delete();
             }
         );
 

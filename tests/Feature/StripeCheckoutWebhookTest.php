@@ -636,6 +636,43 @@ class StripeCheckoutWebhookTest extends TestCase
     }
 
     /**
+     * U6: the stripe replay path credits a top-up package only. A subscription
+     * dead-letter row must be refused clearly and left pending (never credit a
+     * top-up onto a plan event).
+     */
+    public function test_unfulfilled_command_refuses_to_replay_a_subscription_row_through_topup_replay(): void
+    {
+        $user = $this->makeUser();
+        $package = TopupPackage::create([
+            'name' => 'Reveal 100',
+            'credits' => 100,
+            'wallet' => 'reveal',
+            'price' => 39.00,
+            'payment_gateway_required' => true,
+            'is_active' => true,
+        ]);
+
+        \Illuminate\Support\Facades\DB::table('payment_unfulfilled_events')->insert([
+            'provider' => 'stripe',
+            'event_id' => 'evt_sub_replay_1',
+            'event_type' => 'checkout.session.completed',
+            'event_kind' => 'subscription',
+            'reference' => 'cs_sub_1',
+            'metadata' => json_encode(['package_id' => $package->id, 'user_id' => $user->id]),
+            'reason' => 'missing_plan',
+            'status' => 'pending',
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        $this->artisan('payments:unfulfilled', ['--replay' => 'stripe:evt_sub_replay_1', '--confirm' => true])
+            ->assertExitCode(1);
+
+        $this->assertSame(0, $user->fresh()->reveal_topup_credits, 'a subscription row must never credit a top-up');
+        $this->assertDatabaseHas('payment_unfulfilled_events', ['event_id' => 'evt_sub_replay_1', 'status' => 'pending']);
+    }
+
+    /**
      * Two different Stripe events for the SAME session (e.g. completed +
      * async_payment_succeeded) must credit only once: the session id is in the
      * ledger, so the second delivery is a 200 no-op.

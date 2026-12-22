@@ -77,6 +77,8 @@ return [
     ],
 
     // Frontend page the set-password e-mail links to (SPA adds the query string).
-    'set_password_url' => env('SET_PASSWORD_URL', rtrim((string) env('FRONTEND_URL', ''), '/') . '/set-password'),
+    'set_password_url' => (string) (env('SET_PASSWORD_URL')
+        ?: rtrim((string) (env('FRONTEND_URL') ?: env('APP_URL', 'http://localhost')), '/')
+        . '/set-password'),
 
 ];

@@ -393,4 +393,59 @@ class RevealHoldTest extends TestCase
         $this->assertSame(4, $user->reveal_monthly_credits);
         $this->assertSame(1, RevealedContact::count());
     }
+
+    // ---- U7: CreditService::hold() fails loudly on misuse -------------------
+
+    public function test_hold_rejects_a_non_reveal_wallet(): void
+    {
+        $user = $this->makeUser(5);
+
+        $this->expectException(\InvalidArgumentException::class);
+
+        app(\App\Services\CreditService::class)->hold(
+            $user->id, 1, 'bad wallet', null, null, null, 'ai_gen'
+        );
+    }
+
+    public function test_hold_requires_one_wallet_to_cover_the_cost(): void
+    {
+        $user = $this->makeUser(1, 1); // 1 monthly + 1 topup, cost 2
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('covered by one wallet');
+
+        app(\App\Services\CreditService::class)->hold(
+            $user->id, 2, 'split wallet', null, null, null, 'reveal'
+        );
+    }
+
+    public function test_hold_uses_the_topup_wallet_when_monthly_is_empty(): void
+    {
+        $user = $this->makeUser(0, 3);
+
+        $hold = app(\App\Services\CreditService::class)->hold(
+            $user->id, 1, 'topup hold', null, null, null, 'reveal'
+        );
+
+        $this->assertSame('topup', $hold->source);
+        $this->assertSame(2, (int) $user->fresh()->reveal_topup_credits);
+        $this->assertSame(0, (int) $user->fresh()->reveal_monthly_credits);
+    }
+
+    // ---- U9: only insufficient-credit failures map to 403 --------------------
+
+    public function test_discovery_rethrows_unrelated_runtime_exceptions(): void
+    {
+        $this->app->instance(\App\Services\CreditService::class, new class extends \App\Services\CreditService {
+            public function hold(int $userId, int $cost, string $description, ?string $referenceId = null, ?\Illuminate\Database\Eloquent\Model $holdable = null, ?\Illuminate\Support\Carbon $expiresAt = null, string $wallet = 'reveal', string $ledgerType = 'reveal_credit_deduction'): \App\Models\CreditHold
+            {
+                throw new \RuntimeException('boom: unrelated failure');
+            }
+        });
+
+        $user = $this->makeUser(5);
+        $person = $this->makePerson();
+
+        $this->reveal($user, $person)->assertStatus(500);
+    }
 }

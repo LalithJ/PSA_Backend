@@ -92,4 +92,32 @@ class SubscriptionPlanCatalogTest extends TestCase
         $this->assertEquals(190.00, (float) DB::table('subscription_plans')->where('slug', 'starter')->value('annual_price'));
         $this->assertSame(100, (int) DB::table('subscription_plans')->where('slug', 'starter')->value('ai_gen_limit'));
     }
+
+    /**
+     * 2026_12_22_000003 aligns the monthly prices only (15 / 39 / 79) and must
+     * not touch annual_price (the campaign has no annual pricing).
+     */
+    public function test_price_alignment_migration_sets_live_prices_and_leaves_annual_alone(): void
+    {
+        $align = require database_path('migrations/2026_12_22_000003_align_subscription_plan_prices.php');
+
+        // Pre-alignment state: legacy prices + legacy annual values.
+        $align->up();
+
+        $this->assertEquals(15.00, (float) DB::table('subscription_plans')->where('slug', 'starter')->value('price'));
+        $this->assertEquals(39.00, (float) DB::table('subscription_plans')->where('slug', 'pro')->value('price'));
+        $this->assertEquals(79.00, (float) DB::table('subscription_plans')->where('slug', 'enterprise')->value('price'));
+
+        // Annual prices are untouched by this migration (still the seeded 190/490/990).
+        $this->assertEquals(190.00, (float) DB::table('subscription_plans')->where('slug', 'starter')->value('annual_price'));
+        $this->assertEquals(490.00, (float) DB::table('subscription_plans')->where('slug', 'pro')->value('annual_price'));
+        $this->assertEquals(990.00, (float) DB::table('subscription_plans')->where('slug', 'enterprise')->value('annual_price'));
+
+        // Idempotent + reversible.
+        $align->up();
+        $this->assertEquals(15.00, (float) DB::table('subscription_plans')->where('slug', 'starter')->value('price'));
+
+        $align->down();
+        $this->assertEquals(19.00, (float) DB::table('subscription_plans')->where('slug', 'starter')->value('price'));
+    }
 }

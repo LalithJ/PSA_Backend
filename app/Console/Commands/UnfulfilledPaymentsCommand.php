@@ -125,6 +125,14 @@ class UnfulfilledPaymentsCommand extends Command
                     'replayed_at' => now(),
                     'updated_at' => now(),
                 ]);
+
+                // U6: keep the IPN row in sync with the replay so a later
+                // JVZoo retry cannot treat it as a stale `received` row.
+                DB::table('jvzoo_ipn_events')->where('event_key', $eventId)->update([
+                    'status' => 'processed',
+                    'processed_at' => now(),
+                    'updated_at' => now(),
+                ]);
             }
 
             return $outcome;
@@ -145,6 +153,15 @@ class UnfulfilledPaymentsCommand extends Command
      */
     private function replayStripe(object $row, string $eventId, bool $confirm, ?string $userOption = null, ?string $packageOption = null): int
     {
+        // U6: this replay path credits a TOP-UP package. A subscription
+        // dead-letter row must not be replayed through it (it would credit a
+        // top-up onto a plan event). Fail clearly and leave the row pending.
+        if ((string) $row->event_kind !== 'topup') {
+            $this->error("Refusing to replay event_kind '{$row->event_kind}': only topup rows are supported by stripe replay (row left pending).");
+
+            return self::FAILURE;
+        }
+
         $meta = json_decode((string) $row->metadata, true) ?: [];
         $sessionId = (string) ($row->reference ?? ($meta['session_id'] ?? ''));
 

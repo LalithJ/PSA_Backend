@@ -5,7 +5,9 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Hash;
 use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
 use App\Models\SubscriptionPlan;
 use App\Services\SubscriptionService;
 
@@ -23,11 +25,38 @@ class UserController extends Controller
             'first_name' => 'sometimes|string|max:255',
             'last_name' => 'sometimes|string|max:255',
             'email' => ['sometimes', 'email', Rule::unique('users', 'email')->ignore($user->id)],
+            'current_password' => 'sometimes|nullable|string',
             'phone' => 'sometimes|nullable|string|max:20',
             'location' => 'sometimes|nullable|string|max:255',
             'bio' => 'sometimes|nullable|string',
             'avatar_url' => 'sometimes|nullable|url:http,https',
         ]);
+
+        // Changing the sign-in email is a sensitive action: it requires the
+        // current password, and the target must not be an ADMIN_EMAILS address
+        // (a user must not be able to claim admin by renaming their account).
+        if (array_key_exists('email', $data)) {
+            $newEmail = strtolower(trim((string) $data['email']));
+            $currentEmail = strtolower((string) $user->email);
+
+            if ($newEmail !== $currentEmail) {
+                $currentPassword = (string) $request->input('current_password', '');
+
+                if ($currentPassword === '' || ! Hash::check($currentPassword, (string) $user->password)) {
+                    throw ValidationException::withMessages([
+                        'current_password' => ['The current password is incorrect.'],
+                    ]);
+                }
+
+                $admins = array_map('strtolower', array_filter(array_map('trim', (array) config('auth.admin_emails', []))));
+
+                if (in_array($newEmail, $admins, true)) {
+                    throw ValidationException::withMessages([
+                        'email' => ['That email address cannot be used.'],
+                    ]);
+                }
+            }
+        }
 
         // 1. Update User Table (Names and Email)
         $user->update(array_intersect_key($data, array_flip(['first_name', 'last_name', 'email'])));

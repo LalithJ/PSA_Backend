@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Exceptions\InsufficientRevealCreditsException;
 use App\Models\CreditHold;
 use App\Models\CreditTransaction;
 use App\Models\User;
@@ -72,7 +73,7 @@ class CreditService
         $available = $user->reveal_monthly_credits + $user->reveal_topup_credits;
 
         if ($available < $cost) {
-            throw new RuntimeException('Insufficient reveal credits.');
+            throw new InsufficientRevealCreditsException('Insufficient reveal credits.');
         }
 
         // Deduct monthly first, then fall back to topup.
@@ -119,6 +120,12 @@ class CreditService
         string $wallet = 'reveal',
         string $ledgerType = 'reveal_credit_deduction',
     ): CreditHold {
+        // U7: holds are reveal-only today; any other wallet is a programming
+        // error, not an insufficient-credits condition — fail loudly.
+        if ($wallet !== 'reveal') {
+            throw new \InvalidArgumentException("CreditService::hold() supports wallet 'reveal' only, got '{$wallet}'.");
+        }
+
         $user = User::where('id', $userId)
             ->lockForUpdate()
             ->first();
@@ -130,19 +137,19 @@ class CreditService
         $available = $user->reveal_monthly_credits + $user->reveal_topup_credits;
 
         if ($available < $cost) {
-            throw new RuntimeException('Insufficient reveal credits.');
+            throw new InsufficientRevealCreditsException('Insufficient reveal credits.');
         }
 
+        // U7: a hold must be covered by a single wallet (monthly or topup) so
+        // releaseHold() can refund to exactly the wallet that paid.
         if ($user->reveal_monthly_credits >= $cost) {
             $source = 'monthly';
             $user->decrement('reveal_monthly_credits', $cost);
-        } else {
+        } elseif ($user->reveal_topup_credits >= $cost) {
             $source = 'topup';
-            $remaining = $cost - $user->reveal_monthly_credits;
-            $user->update([
-                'reveal_monthly_credits' => 0,
-                'reveal_topup_credits' => max(0, $user->reveal_topup_credits - $remaining),
-            ]);
+            $user->decrement('reveal_topup_credits', $cost);
+        } else {
+            throw new RuntimeException('Credit hold cost must be covered by one wallet (monthly or topup).');
         }
 
         $transaction = CreditTransaction::create([

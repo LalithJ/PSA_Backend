@@ -43,9 +43,19 @@ class JvzooIpnController extends Controller
 
         $payload = $request->all();
 
+        // Throttle check BEFORE the hash work: an IP that already produced 30
+        // failed signatures in the last hour is answered 429 without running
+        // the verifier. The counter only increments on FAILED signatures, so a
+        // legitimate JVZoo IP is unaffected by sporadic bad requests (it would
+        // take 30 failed signatures from that IP within the hour).
+        $key = 'jvzoo-ipn-bad:' . $request->ip();
+
+        if (RateLimiter::tooManyAttempts($key, 30)) {
+            return response()->json(['message' => 'Too many invalid requests'], 429);
+        }
+
         if (! $this->verifier->verify($payload)) {
             // Failed signatures are rate-limited per IP; valid IPNs are not.
-            $key = 'jvzoo-ipn-bad:' . $request->ip();
             RateLimiter::hit($key, 3600);
             $attempts = RateLimiter::attempts($key);
 
@@ -61,10 +71,6 @@ class JvzooIpnController extends Controller
                 'receipt' => $payload['ctransreceipt'] ?? null,
                 'type' => $payload['ctransaction'] ?? null,
             ]);
-
-            if (RateLimiter::tooManyAttempts($key, 30)) {
-                return response()->json(['message' => 'Too many invalid requests'], 429);
-            }
 
             return response()->json(['message' => 'Invalid signature'], 403);
         }

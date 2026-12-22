@@ -6,6 +6,7 @@ use App\Models\SubscriptionPlan;
 use App\Models\User;
 use App\Services\Accounts\SetPasswordLink;
 use App\Services\Payments\UnfulfilledPayments;
+use App\Services\Subscriptions\SubscriptionGate;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
@@ -212,17 +213,30 @@ class JvzooIpnProcessor
      */
     private function applySale(User $user, SubscriptionPlan $plan, array $attributes, Carbon $expiresAt): string
     {
-        if ($this->tier($plan->slug) < $this->tier($user->plan?->slug)) {
-            return 'ignored';
-        }
+        return DB::transaction(function () use ($user, $plan, $attributes, $expiresAt) {
+            $fresh = User::whereKey($user->id)->lockForUpdate()->first();
 
-        if ($user->subscription_expires_at && $user->subscription_expires_at->gt($expiresAt)) {
-            $attributes['subscription_expires_at'] = $user->subscription_expires_at->copy();
-        }
+            if (! $fresh) {
+                return 'missing_user';
+            }
 
-        $user->update($attributes);
+            // A lower-tier SALE never downgrades a higher tier while that
+            // higher-tier subscription is still ACTIVE (U4). An expired or
+            // suspended Pro buyer returning to buy Starter must get Starter.
+            $active = ! app(SubscriptionGate::class)->isExpired($fresh);
 
-        return 'processed';
+            if ($active && $this->tier($plan->slug) < $this->tier($fresh->plan?->slug)) {
+                return 'ignored';
+            }
+
+            if ($fresh->subscription_expires_at && $fresh->subscription_expires_at->gt($expiresAt)) {
+                $attributes['subscription_expires_at'] = $fresh->subscription_expires_at->copy();
+            }
+
+            $fresh->update($attributes);
+
+            return 'processed';
+        });
     }
 
     private function isDuplicateEmail(QueryException $e): bool
@@ -294,6 +308,11 @@ class JvzooIpnProcessor
                 'subscription_product_id' => (string) ($payload['cproditem'] ?? ''),
                 'subscription_price_paid' => $this->pricePaid($payload),
                 'jvzoo_bill_event_key' => $eventKey,
+                // U3: a successful BILL clears a suspension (e.g. a recovered
+                // INSF retry: the rebill finally went through). RFND/CGBK do
+                // not set a distinct reason column today, so BILL clearing
+                // suspended_at is the only recovery path.
+                'suspended_at' => null,
             ]);
 
             return 'processed';
@@ -306,15 +325,23 @@ class JvzooIpnProcessor
             return $this->missingUser($payload, $eventKey, $type);
         }
 
-        // A refund of an old/other product must never suspend the current plan
-        // (e.g. a Starter refund after the buyer upgraded to Pro).
-        if (! $this->isCurrentProduct($user, (string) ($payload['cproditem'] ?? ''), $plan)) {
-            return 'ignored';
-        }
+        return DB::transaction(function () use ($payload, $plan, $user) {
+            $fresh = User::whereKey($user->id)->lockForUpdate()->first();
 
-        $user->update(['suspended_at' => now()]);
+            if (! $fresh) {
+                return 'missing_user';
+            }
 
-        return 'processed';
+            // A refund of an old/other product must never suspend the current
+            // plan (e.g. a Starter refund after the buyer upgraded to Pro).
+            if (! $this->isCurrentProduct($fresh, (string) ($payload['cproditem'] ?? ''), $plan)) {
+                return 'ignored';
+            }
+
+            $fresh->update(['suspended_at' => now()]);
+
+            return 'processed';
+        });
     }
 
     private function isCurrentProduct(User $user, string $productId, SubscriptionPlan $plan): bool

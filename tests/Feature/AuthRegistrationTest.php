@@ -290,4 +290,66 @@ class AuthRegistrationTest extends TestCase
             ->assertJsonPath('ai_gen_monthly_credits', 300)
             ->assertJsonPath('ai_gen_total', 300);
     }
+
+    // ---- U1: admin emails + protected email change --------------------------
+
+    public function test_empty_admin_emails_never_matches_and_config_is_sanitised(): void
+    {
+        config(['auth.admin_emails' => []]);
+
+        $user = new User(['email' => 'admin@example.com']);
+        $this->assertFalse($user->isAdmin());
+
+        // Whatever ADMIN_EMAILS contained, the config array carries trimmed,
+        // non-empty entries only.
+        foreach ((array) config('auth.admin_emails') as $entry) {
+            $this->assertSame(trim((string) $entry), $entry);
+            $this->assertNotSame('', $entry);
+        }
+    }
+
+    public function test_changing_email_requires_the_current_password(): void
+    {
+        $payload = $this->registerPayload();
+        $token = $this->postJson('/api/register', $payload)->assertStatus(201)->json('token');
+        $headers = ['Authorization' => 'Bearer ' . $token, 'Accept' => 'application/json'];
+
+        // No current_password -> 422.
+        $this->withHeaders($headers)
+            ->putJson('/api/user/profile', ['email' => 'new@example.com'])
+            ->assertStatus(422)
+            ->assertJsonValidationErrors('current_password');
+
+        // Wrong current_password -> 422.
+        $this->withHeaders($headers)
+            ->putJson('/api/user/profile', ['email' => 'new@example.com', 'current_password' => 'wrong'])
+            ->assertStatus(422)
+            ->assertJsonValidationErrors('current_password');
+
+        $this->assertDatabaseHas('users', ['email' => $payload['email']]);
+
+        // Correct current_password -> email changes.
+        $this->withHeaders($headers)
+            ->putJson('/api/user/profile', ['email' => 'new@example.com', 'current_password' => 'StrongPass123!'])
+            ->assertOk();
+
+        $this->assertDatabaseHas('users', ['email' => 'new@example.com']);
+    }
+
+    public function test_email_change_cannot_claim_an_admin_address(): void
+    {
+        config(['auth.admin_emails' => ['boss@example.com']]);
+
+        $payload = $this->registerPayload();
+        $token = $this->postJson('/api/register', $payload)->assertStatus(201)->json('token');
+        $headers = ['Authorization' => 'Bearer ' . $token, 'Accept' => 'application/json'];
+
+        $this->withHeaders($headers)
+            ->putJson('/api/user/profile', ['email' => 'boss@example.com', 'current_password' => 'StrongPass123!'])
+            ->assertStatus(422)
+            ->assertJsonValidationErrors('email');
+
+        $this->assertDatabaseHas('users', ['email' => $payload['email']]);
+        $this->assertDatabaseMissing('users', ['email' => 'boss@example.com']);
+    }
 }

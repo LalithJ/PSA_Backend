@@ -1097,4 +1097,102 @@ class JvzooIpnTest extends TestCase
         $this->assertStringNotContainsString((string) $original['cverify'], $show);
         $this->assertStringContainsString('RCPT-1', $show);
     }
+
+    // ---- U3: BILL clears a suspension (recovered INSF retry) -----------------
+
+    public function test_bill_clears_a_suspension_and_renews_the_subscription(): void
+    {
+        $this->postIpn($this->payload(['ctransreceipt' => 'RCPT-U3-1', 'ctranstime' => '1700000000']))->assertOk();
+        $user = User::where('email', 'jane@example.com')->firstOrFail();
+
+        $user->update(['suspended_at' => now()]); // e.g. earlier INSF
+
+        $this->postIpn($this->payload([
+            'ctransaction' => 'BILL', 'ctransreceipt' => 'RCPT-U3-1', 'ctranstime' => '1700600000',
+        ]))->assertOk();
+
+        $user->refresh();
+        $this->assertNull($user->suspended_at, 'a successful BILL must clear the suspension');
+        $this->assertTrue($user->subscription_expires_at->between(now()->addDays(37)->subMinute(), now()->addDays(37)->addMinute()));
+    }
+
+    // ---- U4: expired higher tier can be replaced by a lower tier ------------
+
+    public function test_expired_pro_buyer_can_buy_starter(): void
+    {
+        $pro = SubscriptionPlan::where('slug', 'pro')->firstOrFail();
+        $user = User::create([
+            'first_name' => 'Expired',
+            'last_name' => 'Pro',
+            'email' => 'expired-pro@example.com',
+            'password' => Hash::make('secret'),
+            'subscription_plan_id' => $pro->id,
+            'subscription_product_id' => '222',
+            'subscription_expires_at' => now()->subDays(5),
+        ]);
+
+        $this->postIpn($this->payload([
+            'ccustemail' => 'expired-pro@example.com', 'cproditem' => '111',
+            'ctransreceipt' => 'RCPT-U4-1', 'ctranstime' => '1700000100',
+        ]))->assertOk();
+
+        $user->refresh();
+        $this->assertSame('starter', $user->plan->slug, 'an expired Pro buyer returning to Starter must be granted Starter');
+        $this->assertSame('111', $user->subscription_product_id);
+        $this->assertTrue($user->subscription_expires_at->between(now()->addDays(7)->subMinute(), now()->addDays(7)->addMinute()));
+    }
+
+    // ---- U6: jvzoo replay keeps the stored IPN row in sync -------------------
+
+    public function test_replay_of_a_jvzoo_dead_letter_marks_the_stored_event_processed(): void
+    {
+        // Unknown product -> dead-letter + stored event unknown_product.
+        $this->postIpn($this->payload(['cproditem' => '999', 'ctransreceipt' => 'RCPT-U6-1', 'ctranstime' => '1700000100']))->assertOk();
+
+        $row = \Illuminate\Support\Facades\DB::table('payment_unfulfilled_events')->first();
+        $this->assertSame('unknown_product', $row->reason);
+
+        // Fix the config, then replay.
+        config(['jvzoo.products.999' => ['plan' => 'starter', 'initial_days' => 7, 'renewal_days' => 30, 'grace_days' => 3]]);
+
+        \Illuminate\Support\Facades\Artisan::call('payments:unfulfilled', [
+            '--replay' => 'jvzoo:' . $row->event_id,
+            '--confirm' => true,
+        ]);
+
+        $this->assertDatabaseHas('payment_unfulfilled_events', ['event_id' => $row->event_id, 'status' => 'replayed']);
+        $this->assertDatabaseHas('jvzoo_ipn_events', ['event_key' => $row->event_id, 'status' => 'processed']);
+        $this->assertSame(1, User::where('email', 'jane@example.com')->count());
+    }
+
+    // ---- U8: password reset revokes Sanctum tokens ---------------------------
+
+    public function test_set_password_revokes_existing_sanctum_tokens(): void
+    {
+        $this->postIpn($this->payload())->assertOk();
+        $user = User::where('email', 'jane@example.com')->firstOrFail();
+
+        $user->createToken('old-session');
+        $this->assertSame(1, \Illuminate\Support\Facades\DB::table('personal_access_tokens')->count());
+
+        $token = \Illuminate\Support\Facades\Password::broker()->createToken($user);
+
+        $this->postJson('/api/set-password', [
+            'email' => 'jane@example.com',
+            'token' => $token,
+            'password' => 'NewStrongPass123!',
+            'password_confirmation' => 'NewStrongPass123!',
+        ])->assertOk();
+
+        $this->assertSame(0, \Illuminate\Support\Facades\DB::table('personal_access_tokens')->count(), 'password reset must revoke existing tokens');
+    }
+
+    // ---- config: set-password link is absolute -------------------------------
+
+    public function test_set_password_url_is_absolute(): void
+    {
+        $url = (string) config('jvzoo.set_password_url');
+        $this->assertStringStartsWith('http', $url);
+        $this->assertStringEndsWith('/set-password', $url);
+    }
 }

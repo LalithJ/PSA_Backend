@@ -238,7 +238,9 @@ use Illuminate\Support\Str;
                  'message' => 'No local results found. Background search initiated.'
              ], 202);
          });
-        } catch (\RuntimeException $e) {
+        } catch (\App\Exceptions\InsufficientRevealCreditsException $e) {
+            // U9: only the insufficient-credits condition maps to 403; any other
+            // RuntimeException (e.g. a misconfigured hold) propagates as a 500.
             return $this->insufficientCreditsResponse(
                 $this->creditService()->availableCredits($userId),
                 $cost,
