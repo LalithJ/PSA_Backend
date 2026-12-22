@@ -92,47 +92,179 @@ class JvzooIpnController extends Controller
             return response()->json(['message' => 'Could not persist'], 500);
         }
 
-        if ($inserted !== 1) {
-            // Duplicate delivery. A row still `received` after a few minutes
-            // means a previous delivery persisted the payload but died before
-            // processing (crash / timeout): JVZoo's retry must reprocess it,
-            // otherwise the purchase is lost forever. A fresh `received` row is
-            // a concurrent retry — acknowledge as duplicate (P2).
-            $existing = DB::table('jvzoo_ipn_events')->where('event_key', $eventKey)->first();
-            $touchedAt = $existing ? \Illuminate\Support\Carbon::parse($existing->updated_at ?? $existing->created_at) : null;
-            $stale = $existing
-                && $existing->status === 'received'
-                && $touchedAt
-                && $touchedAt->lt(now()->subMinutes(self::STALE_RECEIVED_MINUTES));
+        $reprocessed = false;
 
-            if (! $stale) {
-                return response()->json(['received' => true, 'duplicate' => true]);
-            }
-
-            Log::warning('JVZoo IPN: reprocessing stale received event', [
-                'event_key' => $eventKey,
-                'receipt' => $payload['ctransreceipt'] ?? null,
-                'received_at' => (string) $touchedAt,
+        if ($inserted === 1) {
+            // New event: mark it `processing` so a crash mid-processing leaves a
+            // row the stale-processing reclaim can pick up after 10 minutes.
+            DB::table('jvzoo_ipn_events')->where('event_key', $eventKey)->update([
+                'status' => 'processing',
+                'updated_at' => now(),
             ]);
-            $this->unfulfilled->alert('jvzoo', 'stale-received:' . $eventKey, 'ipn', [
+        } elseif (! $this->claimStaleEvent($eventKey, $payload)) {
+            // Duplicate delivery of a fresh / terminal row — acknowledge only.
+            return response()->json(['received' => true, 'duplicate' => true]);
+        } else {
+            $reprocessed = true;
+        }
+
+        // Strict payload shape, checked AFTER verification and persistence.
+        // An unexpected shape is never processed: it is dead-lettered + alerted
+        // and still answered 200 (the payload is stored for a later replay).
+        $problem = $this->payloadProblem($payload);
+
+        if ($problem !== null) {
+            DB::table('jvzoo_ipn_events')->where('event_key', $eventKey)->update([
+                'status' => 'invalid',
+                'error' => $problem,
+                'updated_at' => now(),
+            ]);
+
+            $this->unfulfilled->record('jvzoo', $eventKey, 'jvzoo_ipn', [
                 'event_type' => $payload['ctransaction'] ?? null,
                 'reference' => (string) ($payload['ctransreceipt'] ?? ''),
-                'reason' => 'stale_received_event',
-                'metadata' => ['received_at' => (string) $touchedAt],
+                'metadata' => ['product_id' => $payload['cproditem'] ?? null],
+                'reason' => $problem,
             ]);
 
-            $this->processAndRecord($payload, $eventKey);
-
-            return response()->json(['received' => true, 'reprocessed' => true]);
+            return response()->json(['received' => true, 'invalid' => true]);
         }
+
+        $this->alertUnexpectedValues($payload, $eventKey);
 
         $this->processAndRecord($payload, $eventKey);
 
-        return response()->json(['received' => true]);
+        return response()->json($reprocessed
+            ? ['received' => true, 'reprocessed' => true]
+            : ['received' => true]);
     }
 
     /** Minutes a persisted row may stay `received` before a retry reprocesses it. */
     private const STALE_RECEIVED_MINUTES = 5;
+
+    /** Minutes a `processing` row may sit without progress before it is reclaimed. */
+    private const STALE_PROCESSING_MINUTES = 10;
+
+    private const REQUIRED_FIELDS = [
+        'ctransaction', 'cproditem', 'cprodtype', 'ctransreceipt',
+        'ctransamount', 'ctranstime', 'ccustemail',
+    ];
+
+    private const TRANSACTION_TYPES = [
+        'SALE', 'BILL', 'RFND', 'CGBK', 'INSF', 'CANCEL-REBILL', 'UNCANCEL-REBILL',
+    ];
+
+    private const EXPECTED_CPRODTYPES = ['RECURRING', 'ONE_TIME', 'ONE-TIME'];
+
+    private const EXPECTED_PAYMENT_METHODS = ['paypal', 'creditcard', 'echeck', 'ccbill', 'stripe'];
+
+    /**
+     * Atomically reclaim a stale row (received > 5 min, or processing > 10 min).
+     *
+     * The conditional UPDATE is the lock: two concurrent retries both run it and
+     * exactly one changes a row (status received/processing -> processing). The
+     * loser sees 0 affected rows and answers as a duplicate.
+     */
+    private function claimStaleEvent(string $eventKey, array $payload): bool
+    {
+        $existing = DB::table('jvzoo_ipn_events')->where('event_key', $eventKey)->first();
+
+        if (! $existing) {
+            return false;
+        }
+
+        $now = now();
+
+        $claimed = DB::table('jvzoo_ipn_events')
+            ->where('event_key', $eventKey)
+            ->where(function ($q) use ($now) {
+                $q->where(function ($q2) use ($now) {
+                    $q2->where('status', 'received')
+                        ->where('updated_at', '<', $now->copy()->subMinutes(self::STALE_RECEIVED_MINUTES));
+                })->orWhere(function ($q2) use ($now) {
+                    $q2->where('status', 'processing')
+                        ->where('updated_at', '<', $now->copy()->subMinutes(self::STALE_PROCESSING_MINUTES));
+                });
+            })
+            ->update(['status' => 'processing', 'updated_at' => $now]);
+
+        if ($claimed !== 1) {
+            return false;
+        }
+
+        $wasProcessing = $existing->status === 'processing';
+        $reason = $wasProcessing ? 'stale_processing_event' : 'stale_received_event';
+
+        Log::warning('JVZoo IPN: reprocessing stale ' . ($wasProcessing ? 'processing' : 'received') . ' event', [
+            'event_key' => $eventKey,
+            'receipt' => $payload['ctransreceipt'] ?? null,
+            'previous_updated_at' => (string) ($existing->updated_at ?? $existing->created_at),
+        ]);
+
+        $this->unfulfilled->alert('jvzoo', ($wasProcessing ? 'stale-processing:' : 'stale-received:') . $eventKey, 'ipn', [
+            'event_type' => $payload['ctransaction'] ?? null,
+            'reference' => (string) ($payload['ctransreceipt'] ?? ''),
+            'reason' => $reason,
+            'metadata' => ['previous_updated_at' => (string) ($existing->updated_at ?? $existing->created_at)],
+        ]);
+
+        return true;
+    }
+
+    /**
+     * Strict payload shape (after cverify passed). Returns the first problem
+     * reason, or null when the shape is valid.
+     */
+    private function payloadProblem(array $payload): ?string
+    {
+        foreach (self::REQUIRED_FIELDS as $field) {
+            if (! array_key_exists($field, $payload) || $payload[$field] === null) {
+                return 'missing_field:' . $field;
+            }
+        }
+
+        if (! in_array(strtoupper(trim((string) $payload['ctransaction'])), self::TRANSACTION_TYPES, true)) {
+            return 'invalid_transaction_type';
+        }
+
+        if (! ctype_digit((string) $payload['cproditem'])) {
+            return 'invalid_product_id';
+        }
+
+        if (! is_numeric($payload['ctransamount'])) {
+            return 'invalid_amount';
+        }
+
+        return null;
+    }
+
+    /**
+     * Unexpected (but non-fatal) enum values are alerted, never rejected.
+     */
+    private function alertUnexpectedValues(array $payload, string $eventKey): void
+    {
+        $type = strtoupper(trim((string) ($payload['cprodtype'] ?? '')));
+
+        if ($type !== '' && ! in_array($type, self::EXPECTED_CPRODTYPES, true)) {
+            $this->unfulfilled->alert('jvzoo', $eventKey . ':cprodtype', 'jvzoo_ipn', [
+                'event_type' => $payload['ctransaction'] ?? null,
+                'reference' => (string) ($payload['ctransreceipt'] ?? ''),
+                'reason' => 'unexpected_cprodtype',
+                'metadata' => ['cprodtype' => $payload['cprodtype'], 'product_id' => $payload['cproditem'] ?? null],
+            ]);
+        }
+
+        $method = strtolower(trim((string) ($payload['ctranspaymentmethod'] ?? '')));
+
+        if ($method !== '' && ! in_array($method, self::EXPECTED_PAYMENT_METHODS, true)) {
+            $this->unfulfilled->alert('jvzoo', $eventKey . ':ctranspaymentmethod', 'jvzoo_ipn', [
+                'event_type' => $payload['ctransaction'] ?? null,
+                'reference' => (string) ($payload['ctransreceipt'] ?? ''),
+                'reason' => 'unexpected_ctranspaymentmethod',
+                'metadata' => ['ctranspaymentmethod' => $payload['ctranspaymentmethod'], 'product_id' => $payload['cproditem'] ?? null],
+            ]);
+        }
+    }
 
     /**
      * Process a persisted IPN and record the outcome on its row. A processing

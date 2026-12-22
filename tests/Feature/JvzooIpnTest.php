@@ -82,6 +82,7 @@ class JvzooIpnTest extends TestCase
             $t->timestamp('suspended_at')->nullable();
             $t->string('subscription_source', 32)->nullable();
             $t->string('subscription_product_id', 64)->nullable();
+            $t->string('jvzoo_bill_event_key', 64)->nullable();
             $t->decimal('subscription_price_paid', 10, 2)->nullable();
             $t->string('subscription_currency', 3)->nullable()->default('USD');
             $t->timestamps();
@@ -827,5 +828,273 @@ class JvzooIpnTest extends TestCase
         // The late Starter SALE is recorded as ignored.
         $late = \Illuminate\Support\Facades\DB::table('jvzoo_ipn_events')->where('receipt', 'TRIAL-LATE')->first();
         $this->assertSame('ignored', $late->status);
+    }
+
+    // ---- atomic stale-event claim / BILL idempotency -------------------------
+
+    public function test_two_stale_retries_produce_one_reprocess(): void
+    {
+        $f = $this->payload();
+        $key = hash('sha256', 'RCPT-1|SALE|1700000000');
+
+        \Illuminate\Support\Facades\DB::table('jvzoo_ipn_events')->insert([
+            'event_key' => $key, 'receipt' => 'RCPT-1', 'transaction_type' => 'SALE',
+            'product_id' => '111', 'status' => 'received', 'payload' => json_encode($f),
+            'created_at' => now()->subHour(), 'updated_at' => now()->subHour(),
+        ]);
+
+        $this->postIpn($f)->assertOk()->assertJsonPath('reprocessed', true);
+        $this->postIpn($f)->assertOk()->assertJsonPath('duplicate', true);
+
+        $this->assertDatabaseCount('users', 1);
+        $this->assertSame('processed', \Illuminate\Support\Facades\DB::table('jvzoo_ipn_events')->where('event_key', $key)->value('status'));
+    }
+
+    public function test_a_concurrently_claimed_event_is_answered_as_duplicate(): void
+    {
+        $f = $this->payload();
+        $key = hash('sha256', 'RCPT-1|SALE|1700000000');
+
+        // Another request just claimed it: status processing, fresh timestamp.
+        \Illuminate\Support\Facades\DB::table('jvzoo_ipn_events')->insert([
+            'event_key' => $key, 'receipt' => 'RCPT-1', 'transaction_type' => 'SALE',
+            'product_id' => '111', 'status' => 'processing', 'payload' => json_encode($f),
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+
+        $this->postIpn($f)->assertOk()->assertJsonPath('duplicate', true);
+        $this->assertDatabaseCount('users', 0);
+    }
+
+    public function test_stale_processing_row_is_reclaimed_after_ten_minutes(): void
+    {
+        $f = $this->payload();
+        $key = hash('sha256', 'RCPT-1|SALE|1700000000');
+
+        \Illuminate\Support\Facades\DB::table('jvzoo_ipn_events')->insert([
+            'event_key' => $key, 'receipt' => 'RCPT-1', 'transaction_type' => 'SALE',
+            'product_id' => '111', 'status' => 'processing', 'payload' => json_encode($f),
+            'created_at' => now()->subMinutes(12), 'updated_at' => now()->subMinutes(11),
+        ]);
+
+        $this->postIpn($f)->assertOk()->assertJsonPath('reprocessed', true);
+        $this->assertDatabaseCount('users', 1);
+    }
+
+    public function test_fresh_processing_row_is_not_reclaimed(): void
+    {
+        $f = $this->payload();
+        $key = hash('sha256', 'RCPT-1|SALE|1700000000');
+
+        \Illuminate\Support\Facades\DB::table('jvzoo_ipn_events')->insert([
+            'event_key' => $key, 'receipt' => 'RCPT-1', 'transaction_type' => 'SALE',
+            'product_id' => '111', 'status' => 'processing', 'payload' => json_encode($f),
+            'created_at' => now()->subMinutes(5), 'updated_at' => now()->subMinutes(5),
+        ]);
+
+        $this->postIpn($f)->assertOk()->assertJsonPath('duplicate', true);
+        $this->assertDatabaseCount('users', 0);
+    }
+
+    public function test_crashed_bill_is_not_applied_twice(): void
+    {
+        $this->postIpn($this->payload(['ctransreceipt' => 'RCPT-B1', 'ctranstime' => '1700002000']))->assertOk();
+        $user = User::where('email', 'jane@example.com')->firstOrFail();
+
+        $bill = $this->payload([
+            'ctransaction' => 'BILL', 'ctransreceipt' => 'RCPT-B1', 'ctranstime' => '1700600000',
+        ]);
+        $this->postIpn($bill)->assertOk();
+
+        $user->refresh();
+        $expiryAfterBill = $user->subscription_expires_at->copy();
+        $billKey = hash('sha256', 'RCPT-B1|BILL|1700600000');
+        $this->assertSame($billKey, $user->jvzoo_bill_event_key);
+
+        // Simulate a crash after the user update but before the event row was
+        // saved as processed: the row sits in `processing` and is reclaimed.
+        \Illuminate\Support\Facades\DB::table('jvzoo_ipn_events')
+            ->where('event_key', $billKey)
+            ->update(['status' => 'processing', 'updated_at' => now()->subMinutes(11)]);
+
+        $this->postIpn($bill)->assertOk()->assertJsonPath('reprocessed', true);
+
+        $user->refresh();
+        $this->assertTrue($user->subscription_expires_at->equalTo($expiryAfterBill), 'a reclaimed BILL must not extend twice');
+        $this->assertSame('processed', \Illuminate\Support\Facades\DB::table('jvzoo_ipn_events')->where('event_key', $billKey)->value('status'));
+    }
+
+    // ---- cvendthru mismatch alert -------------------------------------------
+
+    public function test_cvendthru_mismatch_is_dead_lettered_and_alerted_but_email_lookup_still_applies(): void
+    {
+        $this->postIpn($this->payload(['ccustemail' => 'victim@example.com', 'ctransreceipt' => 'V-1']))->assertOk();
+        $victim = User::where('email', 'victim@example.com')->firstOrFail();
+        $victimExpiry = $victim->subscription_expires_at->copy();
+        $victimProduct = $victim->subscription_product_id;
+
+        $this->postIpn($this->payload([
+            'ccustemail' => 'attacker@example.com', 'ctransreceipt' => 'A-1',
+            'ctranstime' => '1700000500', 'cvendthru' => (string) $victim->id,
+        ]))->assertOk();
+
+        $row = \Illuminate\Support\Facades\DB::table('payment_unfulfilled_events')
+            ->where('reason', 'cvendthru_email_mismatch')->first();
+        $this->assertNotNull($row, 'the mismatch must be dead-lettered');
+        $this->assertStringEndsWith(':cvendthru', $row->event_id);
+
+        $meta = json_decode((string) $row->metadata, true);
+        $this->assertSame($victim->id, (int) $meta['cvendthru_user_id']);
+        $this->assertArrayNotHasKey('email', $meta, 'identifiers only — no emails in the alert');
+        $this->assertStringNotContainsString('@', (string) $row->metadata);
+
+        // The email lookup still applies: the buyer got their own account.
+        $buyer = User::where('email', 'attacker@example.com')->first();
+        $this->assertNotNull($buyer);
+        $this->assertNotSame($victim->id, $buyer->id);
+        $victim->refresh();
+        $this->assertTrue($victim->subscription_expires_at->equalTo($victimExpiry), 'the victim account must be untouched');
+        $this->assertSame($victimProduct, $victim->subscription_product_id);
+    }
+
+    // ---- strict payload shape -----------------------------------------------
+
+    public function test_payload_missing_a_required_field_is_persisted_acknowledged_and_dead_lettered(): void
+    {
+        $f = $this->payload();
+        unset($f['ctransreceipt']);
+        $f = $this->signed($f);
+
+        $this->postIpn($f)->assertOk()->assertJsonPath('invalid', true);
+
+        $this->assertDatabaseCount('users', 0);
+        $this->assertDatabaseHas('jvzoo_ipn_events', ['status' => 'invalid', 'error' => 'missing_field:ctransreceipt']);
+        $this->assertDatabaseHas('payment_unfulfilled_events', ['reason' => 'missing_field:ctransreceipt']);
+    }
+
+    public function test_invalid_transaction_type_is_rejected_as_invalid_shape(): void
+    {
+        $this->postIpn($this->payload(['ctransaction' => 'BOGUS']))->assertOk()->assertJsonPath('invalid', true);
+
+        $this->assertDatabaseCount('users', 0);
+        $this->assertDatabaseHas('jvzoo_ipn_events', ['status' => 'invalid', 'error' => 'invalid_transaction_type']);
+        $this->assertDatabaseHas('payment_unfulfilled_events', ['reason' => 'invalid_transaction_type']);
+    }
+
+    public function test_non_numeric_product_id_is_rejected_as_invalid_shape(): void
+    {
+        $this->postIpn($this->payload(['cproditem' => 'ABC']))->assertOk()->assertJsonPath('invalid', true);
+
+        $this->assertDatabaseCount('users', 0);
+        $this->assertDatabaseHas('jvzoo_ipn_events', ['status' => 'invalid', 'error' => 'invalid_product_id']);
+    }
+
+    public function test_non_numeric_amount_is_rejected_as_invalid_shape(): void
+    {
+        $this->postIpn($this->payload(['ctransamount' => 'ten']))->assertOk()->assertJsonPath('invalid', true);
+
+        $this->assertDatabaseCount('users', 0);
+        $this->assertDatabaseHas('jvzoo_ipn_events', ['status' => 'invalid', 'error' => 'invalid_amount']);
+    }
+
+    public function test_unexpected_cprodtype_alerts_but_still_processes(): void
+    {
+        \Illuminate\Support\Facades\Log::spy();
+
+        $this->postIpn($this->payload(['cprodtype' => 'LIFETIME']))->assertOk();
+
+        $this->assertDatabaseCount('users', 1);
+        \Illuminate\Support\Facades\Log::shouldHaveReceived('error')
+            ->withArgs(fn ($message) => is_string($message) && str_contains($message, 'unexpected_cprodtype'))
+            ->atLeast()->once();
+    }
+
+    public function test_unexpected_payment_method_alerts_but_still_processes(): void
+    {
+        \Illuminate\Support\Facades\Log::spy();
+
+        $this->postIpn($this->payload(['ctranspaymentmethod' => 'bitcoin']))->assertOk();
+
+        $this->assertDatabaseCount('users', 1);
+        \Illuminate\Support\Facades\Log::shouldHaveReceived('error')
+            ->withArgs(fn ($message) => is_string($message) && str_contains($message, 'unexpected_ctranspaymentmethod'))
+            ->atLeast()->once();
+    }
+
+    // ---- payload fixtures ---------------------------------------------------
+
+    public function test_both_amount_styles_are_accepted(): void
+    {
+        $this->postIpn($this->payload(['ctransamount' => '300', 'ccustemail' => 'cents@example.com', 'ctransreceipt' => 'AMT-1']))->assertOk();
+        $this->postIpn($this->payload(['ctransamount' => '3.00', 'ccustemail' => 'dollars@example.com', 'ctransreceipt' => 'AMT-2']))->assertOk();
+
+        $this->assertSame(2, User::count());
+    }
+
+    public function test_trailing_space_name_is_trimmed_on_the_account(): void
+    {
+        $this->postIpn($this->payload(['ccustname' => 'Jane Buyer ']))->assertOk();
+
+        $user = User::where('email', 'jane@example.com')->firstOrFail();
+        $this->assertSame('Jane', $user->first_name);
+        $this->assertSame('Buyer', $user->last_name);
+    }
+
+    public function test_utf8_and_apostrophe_names_are_accepted(): void
+    {
+        $this->postIpn($this->payload([
+            'ccustname' => "José O'Brien", 'ccustemail' => 'jose@example.com', 'ctransreceipt' => 'UTF-1',
+        ]))->assertOk();
+
+        $user = User::where('email', 'jose@example.com')->firstOrFail();
+        $this->assertSame('José', $user->first_name);
+        $this->assertSame("O'Brien", $user->last_name);
+    }
+
+    public function test_empty_ccustemail_is_dead_lettered_as_missing_email(): void
+    {
+        $this->postIpn($this->payload(['ccustemail' => '', 'ctransreceipt' => 'NO-EMAIL']))->assertOk();
+
+        $this->assertDatabaseCount('users', 0);
+        $this->assertDatabaseHas('payment_unfulfilled_events', ['reason' => 'missing_email']);
+    }
+
+    public function test_very_long_cvendthru_is_ignored_safely(): void
+    {
+        $long = str_repeat('7', 40);
+
+        $this->postIpn($this->payload([
+            'ccustemail' => 'longcv@example.com', 'ctransreceipt' => 'CV-1', 'cvendthru' => $long,
+        ]))->assertOk();
+
+        $user = User::where('email', 'longcv@example.com')->first();
+        $this->assertNotNull($user);
+        $this->assertSame(1, User::count());
+    }
+
+    // ---- jvzoo:events command ------------------------------------------------
+
+    public function test_jvzoo_events_lists_recent_events_and_masks_the_payload(): void
+    {
+        $this->postIpn($this->payload())->assertOk();
+
+        \Illuminate\Support\Facades\Artisan::call('jvzoo:events');
+        $list = \Illuminate\Support\Facades\Artisan::output();
+        $this->assertStringContainsString('RCPT-1', $list);
+        $this->assertStringContainsString('SALE', $list);
+        $this->assertStringContainsString('processed', $list);
+        $this->assertStringContainsString('3.00', $list);
+
+        $event = \Illuminate\Support\Facades\DB::table('jvzoo_ipn_events')->first();
+        $original = json_decode((string) $event->payload, true);
+
+        \Illuminate\Support\Facades\Artisan::call('jvzoo:events', ['--show' => $event->event_key]);
+        $show = \Illuminate\Support\Facades\Artisan::output();
+
+        $this->assertStringContainsString('j***@example.com', $show);
+        $this->assertStringContainsString('********', $show);
+        $this->assertStringNotContainsString('jane@example.com', $show);
+        $this->assertStringNotContainsString((string) $original['cverify'], $show);
+        $this->assertStringContainsString('RCPT-1', $show);
     }
 }

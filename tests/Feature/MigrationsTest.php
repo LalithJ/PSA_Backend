@@ -34,6 +34,7 @@ class MigrationsTest extends TestCase
         // Columns added by the 2026-12-21/22 migrations.
         $this->assertTrue(Schema::hasColumn('users', 'suspended_at'));
         $this->assertTrue(Schema::hasColumn('users', 'subscription_product_id'));
+        $this->assertTrue(Schema::hasColumn('users', 'jvzoo_bill_event_key'));
         $this->assertTrue(Schema::hasColumn('credit_holds', 'status'));
         $this->assertTrue(Schema::hasColumn('credit_holds', 'source'));
         $this->assertTrue(Schema::hasColumn('credit_holds', 'expires_at'));

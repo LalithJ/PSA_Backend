@@ -29,6 +29,7 @@ class User extends Authenticatable
         'subscription_product_id',
         'subscription_price_paid',
         'subscription_currency',
+        'jvzoo_bill_event_key',
         'last_credit_reset_at',
         'ai_gen_last_reset_at',
     ];

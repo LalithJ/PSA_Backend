@@ -63,7 +63,7 @@ class JvzooIpnProcessor
             return 'unknown_plan';
         }
 
-        $user = $this->resolveUser($payload);
+        $user = $this->resolveUser($payload, $eventKey);
 
         return match ($type) {
             'SALE' => $this->sale($payload, $product, $plan, $user, $eventKey, $type),
@@ -74,7 +74,7 @@ class JvzooIpnProcessor
         };
     }
 
-    private function resolveUser(array $payload): ?User
+    private function resolveUser(array $payload, string $eventKey): ?User
     {
         // Upsell: the parent receipt (cupsellreceipt) identifies the original
         // purchase, which is where the buyer's account lives.
@@ -89,17 +89,17 @@ class JvzooIpnProcessor
 
             if ($parent) {
                 $parentPayload = json_decode((string) $parent->payload, true) ?: [];
-                $user = $this->resolveUserByVendorOrEmail($parentPayload);
+                $user = $this->resolveUserByVendorOrEmail($parentPayload, $eventKey);
                 if ($user) {
                     return $user;
                 }
             }
         }
 
-        return $this->resolveUserByVendorOrEmail($payload);
+        return $this->resolveUserByVendorOrEmail($payload, $eventKey);
     }
 
-    private function resolveUserByVendorOrEmail(array $payload): ?User
+    private function resolveUserByVendorOrEmail(array $payload, string $eventKey = ''): ?User
     {
         $email = strtolower(trim((string) ($payload['ccustemail'] ?? '')));
         $candidate = trim((string) ($payload['cvendthru'] ?? ''));
@@ -112,6 +112,20 @@ class JvzooIpnProcessor
             // account (P7). Otherwise fall through to the email lookup.
             if ($user && $email !== '' && strtolower((string) $user->email) === $email) {
                 return $user;
+            }
+
+            if ($user && $email !== '' && $eventKey !== '') {
+                // A mismatch is a security signal: dead-letter + alert it with
+                // identifiers only (no emails), then still apply the email lookup.
+                $this->unfulfilled->record('jvzoo', $eventKey . ':cvendthru', 'jvzoo_ipn', [
+                    'event_type' => $payload['ctransaction'] ?? null,
+                    'reference' => (string) ($payload['ctransreceipt'] ?? ''),
+                    'metadata' => [
+                        'cvendthru_user_id' => $user->id,
+                        'product_id' => $payload['cproditem'] ?? null,
+                    ],
+                    'reason' => 'cvendthru_email_mismatch',
+                ]);
             }
         }
 
@@ -257,17 +271,33 @@ class JvzooIpnProcessor
             ? $user->subscription_expires_at
             : now();
 
-        $user->update([
-            'subscription_plan_id' => $plan->id,
-            'reveal_monthly_credits' => $plan->reveal_monthly_credits,
-            'ai_gen_monthly_credits' => $plan->ai_gen_limit,
-            'subscription_expires_at' => $base->copy()->addDays((int) $renewalDays),
-            'subscription_source' => 'jvzoo',
-            'subscription_product_id' => (string) ($payload['cproditem'] ?? ''),
-            'subscription_price_paid' => $this->pricePaid($payload),
-        ]);
+        return DB::transaction(function () use ($user, $payload, $plan, $renewalDays, $eventKey, $base) {
+            $fresh = User::whereKey($user->id)->lockForUpdate()->first();
 
-        return 'processed';
+            if (! $fresh) {
+                return 'missing_user';
+            }
+
+            // Idempotency: a reclaimed stale event that was already applied
+            // must not extend the subscription a second time (crash after the
+            // user update, before the event status was saved).
+            if ($fresh->jvzoo_bill_event_key !== null && $fresh->jvzoo_bill_event_key === $eventKey) {
+                return 'processed';
+            }
+
+            $fresh->update([
+                'subscription_plan_id' => $plan->id,
+                'reveal_monthly_credits' => $plan->reveal_monthly_credits,
+                'ai_gen_monthly_credits' => $plan->ai_gen_limit,
+                'subscription_expires_at' => $base->copy()->addDays((int) $renewalDays),
+                'subscription_source' => 'jvzoo',
+                'subscription_product_id' => (string) ($payload['cproditem'] ?? ''),
+                'subscription_price_paid' => $this->pricePaid($payload),
+                'jvzoo_bill_event_key' => $eventKey,
+            ]);
+
+            return 'processed';
+        });
     }
 
     private function suspend(array $payload, array $product, SubscriptionPlan $plan, ?User $user, string $eventKey, string $type): string
