@@ -32,7 +32,7 @@ class DualCreditSystemTest extends TestCase
     {
         parent::setUp();
 
-        foreach (['education', 'experience', 'generated_messages', 'revealed_contacts', 'my_contacts', 'credit_transactions', 'personal_access_tokens', 'people', 'users'] as $table) {
+        foreach (['education', 'experience', 'generated_messages', 'email_scraper_jobs', 'credit_holds', 'revealed_contacts', 'my_contacts', 'credit_transactions', 'personal_access_tokens', 'people', 'users'] as $table) {
             Schema::dropIfExists($table);
         }
 
@@ -94,6 +94,42 @@ class DualCreditSystemTest extends TestCase
             $t->string('type');
             $t->string('description')->nullable();
             $t->string('reference_id')->nullable();
+            $t->timestamps();
+        });
+
+        Schema::create('email_scraper_jobs', function ($t) {
+            $t->id();
+            $t->char('job_uuid', 36);
+            $t->unsignedBigInteger('user_id');
+            $t->string('status')->default('pending');
+            $t->integer('progress')->default(0);
+            $t->text('error_message')->nullable();
+            $t->json('search_params')->nullable();
+            $t->string('search_type')->default('contact_enrichment');
+            $t->string('match_type');
+            $t->timestamp('started_at')->nullable();
+            $t->timestamp('completed_at')->nullable();
+            $t->timestamp('created_at')->nullable();
+            $t->timestamp('updated_at')->nullable();
+            $t->unique('job_uuid');
+        });
+
+        Schema::create('credit_holds', function ($t) {
+            $t->id();
+            $t->foreignId('user_id')->constrained()->onDelete('cascade');
+            $t->string('wallet', 16)->default('reveal');
+            $t->enum('source', ['monthly', 'topup']);
+            $t->integer('amount');
+            $t->enum('status', ['held', 'captured', 'released'])->default('held');
+            $t->string('holdable_type')->nullable();
+            $t->unsignedBigInteger('holdable_id')->nullable();
+            $t->string('reference_id')->nullable();
+            $t->string('description')->nullable();
+            $t->unsignedBigInteger('credit_transaction_id')->nullable();
+            $t->unsignedBigInteger('release_transaction_id')->nullable();
+            $t->timestamp('expires_at')->nullable();
+            $t->timestamp('captured_at')->nullable();
+            $t->timestamp('released_at')->nullable();
             $t->timestamps();
         });
 

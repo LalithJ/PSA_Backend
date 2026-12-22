@@ -106,6 +106,25 @@ class ContactRevealEmptyValueTest extends TestCase
             $t->unique('job_uuid');
         });
 
+        Schema::create('credit_holds', function ($t) {
+            $t->id();
+            $t->foreignId('user_id')->constrained()->onDelete('cascade');
+            $t->string('wallet', 16)->default('reveal');
+            $t->enum('source', ['monthly', 'topup']);
+            $t->integer('amount');
+            $t->enum('status', ['held', 'captured', 'released'])->default('held');
+            $t->string('holdable_type')->nullable();
+            $t->unsignedBigInteger('holdable_id')->nullable();
+            $t->string('reference_id')->nullable();
+            $t->string('description')->nullable();
+            $t->unsignedBigInteger('credit_transaction_id')->nullable();
+            $t->unsignedBigInteger('release_transaction_id')->nullable();
+            $t->timestamp('expires_at')->nullable();
+            $t->timestamp('captured_at')->nullable();
+            $t->timestamp('released_at')->nullable();
+            $t->timestamps();
+        });
+
         Schema::create('personal_access_tokens', function ($t) {
             $t->id();
             $t->morphs('tokenable');
@@ -158,9 +177,10 @@ class ContactRevealEmptyValueTest extends TestCase
             ->assertJsonPath('type', 'scraper_triggered');
 
         $user->refresh();
-        $this->assertSame(5, $user->reveal_monthly_credits, 'no credit may be charged for an empty value');
+        $this->assertSame(4, $user->reveal_monthly_credits, 'discovery holds 1 credit (nothing consumed yet)');
         $this->assertSame(0, RevealedContact::count());
         $this->assertSame(1, EmailScraperJob::count());
+        $this->assertDatabaseHas('credit_holds', ['user_id' => $user->id, 'status' => 'held', 'amount' => 1]);
     }
 
     public static function emptyEmails(): array
@@ -186,7 +206,7 @@ class ContactRevealEmptyValueTest extends TestCase
             ->assertStatus(202);
 
         $user->refresh();
-        $this->assertSame(5, $user->reveal_monthly_credits);
+        $this->assertSame(4, $user->reveal_monthly_credits, 'discovery holds 1 credit, nothing consumed');
         $this->assertSame(0, RevealedContact::count());
     }
 
@@ -199,7 +219,7 @@ class ContactRevealEmptyValueTest extends TestCase
             ->assertStatus(202);
 
         $user->refresh();
-        $this->assertSame(5, $user->reveal_monthly_credits);
+        $this->assertSame(4, $user->reveal_monthly_credits, 'discovery holds 1 credit, nothing consumed');
         $this->assertSame(0, RevealedContact::count());
         $this->assertSame(1, EmailScraperJob::count());
     }
@@ -259,7 +279,7 @@ class ContactRevealEmptyValueTest extends TestCase
             ->assertJsonMissingPath('value');
 
         $user->refresh();
-        $this->assertSame(5, $user->reveal_monthly_credits, 'discovery trigger must not charge');
+        $this->assertSame(4, $user->reveal_monthly_credits, 'discovery trigger only holds 1 credit');
         $this->assertSame(0, RevealedContact::count());
         $this->assertSame(1, EmailScraperJob::count());
 
@@ -273,15 +293,18 @@ class ContactRevealEmptyValueTest extends TestCase
             ->assertJsonPath('value', json_encode(['found@acme.com']));
 
         $user->refresh();
-        $this->assertSame(4, $user->reveal_monthly_credits, 'finalize must charge exactly one credit');
+        $this->assertSame(4, $user->reveal_monthly_credits, 'finalize captures the hold, no second charge');
         $this->assertSame(1, RevealedContact::count());
         $this->assertSame(1, EmailScraperJob::count(), 'finalize must not spawn a second job');
+        // The reservation (hold) was written at discovery with the job_uuid as
+        // its ledger reference; finalize captures it instead of charging again.
         $this->assertDatabaseHas('credit_transactions', [
             'user_id' => $user->id,
             'amount' => -1,
             'type' => 'reveal_credit_deduction',
-            'reference_id' => $person->id,
+            'reference_id' => EmailScraperJob::firstOrFail()->job_uuid,
         ]);
+        $this->assertSame(1, \App\Models\CreditHold::where('status', 'captured')->count());
     }
 
     /**
@@ -298,7 +321,7 @@ class ContactRevealEmptyValueTest extends TestCase
         $this->postJson("/api/people/{$person->id}/reveal", ['type' => 'email'], $headers)->assertStatus(202);
 
         $user->refresh();
-        $this->assertSame(5, $user->reveal_monthly_credits);
+        $this->assertSame(4, $user->reveal_monthly_credits, 'one hold only, nothing consumed');
         $this->assertSame(0, RevealedContact::count());
         $this->assertSame(1, EmailScraperJob::count(), 'the in-flight job is reused, not duplicated');
     }

@@ -2,9 +2,12 @@
 
 namespace App\Services;
 
+use App\Models\CreditHold;
 use App\Models\CreditTransaction;
 use App\Models\User;
 use Illuminate\Database\Eloquent\Collection;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use RuntimeException;
 
@@ -91,5 +94,138 @@ class CreditService
             'description' => $description,
             'reference_id' => $referenceId,
         ]);
+    }
+
+    /**
+     * Two-phase reservation: reserve `cost` credits for a background job.
+     *
+     * MUST be called from within a DB::transaction. The credits leave the
+     * wallet immediately (monthly first, then topup) and a ledger
+     * `reveal_credit_deduction` row is written, so the user cannot start more
+     * jobs than they can pay for. The hold is later either captured (kept, the
+     * reveal is finalized) or released (refunded to the SAME wallet).
+     *
+     * `cost` must be payable from a single wallet (today always 1).
+     *
+     * @throws RuntimeException When the user has insufficient credits.
+     */
+    public function hold(
+        int $userId,
+        int $cost,
+        string $description,
+        ?string $referenceId = null,
+        ?Model $holdable = null,
+        ?Carbon $expiresAt = null,
+        string $wallet = 'reveal',
+        string $ledgerType = 'reveal_credit_deduction',
+    ): CreditHold {
+        $user = User::where('id', $userId)
+            ->lockForUpdate()
+            ->first();
+
+        if (! $user) {
+            throw new RuntimeException('User not found.');
+        }
+
+        $available = $user->reveal_monthly_credits + $user->reveal_topup_credits;
+
+        if ($available < $cost) {
+            throw new RuntimeException('Insufficient reveal credits.');
+        }
+
+        if ($user->reveal_monthly_credits >= $cost) {
+            $source = 'monthly';
+            $user->decrement('reveal_monthly_credits', $cost);
+        } else {
+            $source = 'topup';
+            $remaining = $cost - $user->reveal_monthly_credits;
+            $user->update([
+                'reveal_monthly_credits' => 0,
+                'reveal_topup_credits' => max(0, $user->reveal_topup_credits - $remaining),
+            ]);
+        }
+
+        $transaction = CreditTransaction::create([
+            'user_id' => $user->id,
+            'amount' => -$cost,
+            'type' => $ledgerType,
+            'description' => $description,
+            'reference_id' => $referenceId,
+        ]);
+
+        return CreditHold::create([
+            'user_id' => $user->id,
+            'wallet' => $wallet,
+            'source' => $source,
+            'amount' => $cost,
+            'status' => CreditHold::STATUS_HELD,
+            'holdable_type' => $holdable ? $holdable::class : '',
+            'holdable_id' => $holdable ? $holdable->getKey() : 0,
+            'reference_id' => $referenceId,
+            'description' => $description,
+            'credit_transaction_id' => $transaction->id,
+            'expires_at' => $expiresAt,
+        ]);
+    }
+
+    /**
+     * Capture a held reservation (keep the credits; no wallet movement, the
+     * original deduction stands). Idempotent: a hold that is not `held` is
+     * left untouched.
+     */
+    public function captureHold(CreditHold $hold): bool
+    {
+        $locked = CreditHold::whereKey($hold->id)->lockForUpdate()->first();
+
+        if (! $locked || $locked->status !== CreditHold::STATUS_HELD) {
+            return false;
+        }
+
+        $locked->update([
+            'status' => CreditHold::STATUS_CAPTURED,
+            'captured_at' => now(),
+        ]);
+
+        return true;
+    }
+
+    /**
+     * Release a held reservation: refund the amount to the SAME wallet it was
+     * taken from and write the ledger `reveal_credit_refund` row. Idempotent:
+     * a hold that is not `held` is left untouched.
+     */
+    public function releaseHold(CreditHold $hold, string $reason): ?CreditTransaction
+    {
+        $locked = CreditHold::whereKey($hold->id)->lockForUpdate()->first();
+
+        if (! $locked || $locked->status !== CreditHold::STATUS_HELD) {
+            return null;
+        }
+
+        $user = User::where('id', $locked->user_id)->lockForUpdate()->first();
+
+        if ($user) {
+            if ($locked->source === 'monthly') {
+                $user->increment('reveal_monthly_credits', $locked->amount);
+            } else {
+                $user->increment('reveal_topup_credits', $locked->amount);
+            }
+        }
+
+        $transaction = CreditTransaction::create([
+            'user_id' => $locked->user_id,
+            'amount' => $locked->amount,
+            'type' => 'reveal_credit_refund',
+            'description' => $reason,
+            'reference_id' => $locked->reference_id,
+        ]);
+
+        $locked->update([
+            'status' => CreditHold::STATUS_RELEASED,
+            'released_at' => now(),
+            'release_transaction_id' => $transaction->id,
+        ]);
+
+        return $transaction;
     }
 }
