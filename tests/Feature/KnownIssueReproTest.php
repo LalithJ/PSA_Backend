@@ -779,6 +779,51 @@ class KnownIssueReproTest extends TestCase
     // F. Drift check command + capture/release on the same hold.
     // =====================================================================
 
+    public function test_E_search_params_person_id_as_int_still_matches_the_existing_job(): void
+    {
+        $user = $this->user(['reveal_monthly_credits' => 5]);
+
+        // A numeric person id whose job row stores person_id as a JSON number.
+        $person = Person::create(['id' => '123', 'first_name' => 'Num', 'last_name' => 'Pid']);
+        $job = EmailScraperJob::create([
+            'user_id' => $user->id,
+            'job_uuid' => (string) Str::uuid(),
+            'status' => 'pending',
+            'match_type' => 'email',
+            'search_params' => ['person_id' => 123],
+        ]);
+
+        $resp = $this->reveal($user, $person)->assertStatus(202);
+
+        // If the JSON int does not match the string lookup, a SECOND job is
+        // created instead of returning the in-flight one.
+        $this->assertSame(1, EmailScraperJob::count(), 'existing int-typed job was not found -> duplicate job created: ' . json_encode($resp->json()));
+    }
+
+    public function test_E_active_hold_finds_an_int_typed_person_id(): void
+    {
+        $user = $this->user(['reveal_monthly_credits' => 5]);
+        $person = Person::create(['id' => '123', 'first_name' => 'Num', 'last_name' => 'Pid', 'email' => 'num@example.com']);
+
+        $job = EmailScraperJob::create([
+            'user_id' => $user->id,
+            'job_uuid' => (string) Str::uuid(),
+            'status' => 'processing',
+            'match_type' => 'email',
+            'search_params' => ['person_id' => 123],
+        ]);
+
+        app(CreditService::class)->hold($user->id, 1, 'Hold', $job->job_uuid, $job, now()->addMinutes(15));
+        $this->assertSame(4, (int) $user->fresh()->reveal_monthly_credits);
+
+        $this->reveal($user, $person)->assertStatus(200);
+
+        // The hold must be captured (not charged a second time).
+        $this->assertSame('captured', CreditHold::firstOrFail()->status);
+        $this->assertSame(4, (int) $user->fresh()->reveal_monthly_credits, 'double charge: the hold was not found');
+        $this->assertSame(1, RevealedContact::count());
+    }
+
     public function test_F_no_credit_drift_check_command_exists(): void
     {
         $names = array_keys(Artisan::all());
@@ -844,4 +889,5 @@ class KnownIssueReproTest extends TestCase
         $this->assertSame(0, CreditTransaction::where('type', 'reveal_credit_refund')->where('user_id', $user->id)->count());
     }
 }
+
 
