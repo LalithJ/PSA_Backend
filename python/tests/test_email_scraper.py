@@ -371,6 +371,87 @@ class EmailScraperTest(unittest.TestCase):
         output = buffer.getvalue()
         self.assertRegex(output, r"job=9 provider=anysite latency_ms=\d+ outcome=ok")
 
+    # --- item l.4: 429 retry + per-worker concurrency cap ------------------
+
+    def test_429_retries_with_exponential_backoff_then_succeeds(self):
+        self.db.add_job(10)
+        self.db.leads["p-1"] = "https://www.linkedin.com/in/someone"
+
+        calls = {"n": 0}
+
+        def post(*a, **k):
+            calls["n"] += 1
+            if calls["n"] < 3:
+                return provider_response(429, text="slow down")
+            return provider_response(200, payload=[{"email": "a@b.com"}])
+
+        with mock.patch("time.sleep") as sleep:
+            self.run_worker(post=post)
+
+        self.assertEqual(3, calls["n"])
+        self.assertEqual([2.0, 4.0], [c.args[0] for c in sleep.call_args_list])
+        self.assertEqual("completed", self.db.jobs[10]["status"])
+
+    def test_429_exhausts_the_bounded_attempts_and_fails_the_job(self):
+        self.db.add_job(11)
+        self.db.leads["p-1"] = "https://www.linkedin.com/in/someone"
+
+        calls = {"n": 0}
+
+        def post(*a, **k):
+            calls["n"] += 1
+            return provider_response(429, text="slow down")
+
+        with mock.patch("time.sleep") as sleep:
+            self.run_worker(post=post)
+
+        self.assertEqual(4, calls["n"], 'PROVIDER_MAX_ATTEMPTS')
+        self.assertEqual(3, sleep.call_count, 'no sleep after the last attempt')
+        job = self.db.jobs[11]
+        self.assertEqual("failed", job["status"])
+        self.assertIn("429", job["error_message"])
+        self.assertIn("after 4 attempts", job["error_message"])
+
+    def test_retry_after_header_is_honoured_and_capped(self):
+        resp = provider_response(429, text="slow down")
+        resp.headers = {"Retry-After": "7"}
+        with mock.patch.object(self.mod.requests, "post", return_value=resp), mock.patch("time.sleep") as sleep:
+            with self.assertRaises(self.mod.ProviderError):
+                self.mod.fetch_emails_from_anysite("u")
+        self.assertEqual([7.0, 7.0, 8.0], [c.args[0] for c in sleep.call_args_list])
+
+        resp2 = provider_response(429, text="slow down")
+        resp2.headers = {"Retry-After": "9999"}
+        with mock.patch.object(self.mod, "requests") as reqs, mock.patch("time.sleep") as sleep:
+            reqs.post.return_value = resp2
+            with self.assertRaises(self.mod.ProviderError):
+                self.mod.fetch_emails_from_anysite("u")
+        self.assertEqual([60.0, 60.0, 60.0], [c.args[0] for c in sleep.call_args_list])
+
+    def test_provider_concurrency_is_capped_per_worker(self):
+        self.mod._PROVIDER_SLOTS = threading.BoundedSemaphore(2)
+        state = {"active": 0, "peak": 0}
+        lock = threading.Lock()
+
+        def post(*a, **k):
+            with lock:
+                state["active"] += 1
+                state["peak"] = max(state["peak"], state["active"])
+            time.sleep(0.05)
+            with lock:
+                state["active"] -= 1
+            return provider_response(200, payload=[{"email": "a@b.com"}])
+
+        with mock.patch.object(self.mod.requests, "post", side_effect=post):
+            threads = [threading.Thread(target=self.mod.fetch_emails_from_anysite, args=("u",)) for _ in range(6)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+        self.assertLessEqual(state["peak"], 2, 'per-worker provider concurrency cap')
+        self.assertGreaterEqual(state["peak"], 2, 'the test should actually overlap')
+
 
 if __name__ == "__main__":
     unittest.main()

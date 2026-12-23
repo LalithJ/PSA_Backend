@@ -126,6 +126,7 @@ running (the old hardcoded values are on the owner rotation list).
 | j.4 | Heartbeat thread touches `updated_at` every `HEARTBEAT_INTERVAL_SECONDS` (default 30 s) while the provider call runs, so the reconciler's 10-minute running lease reflects liveness. |
 | j.5 | `main()` loop with `POLL_INTERVAL_SECONDS` (default 3 s) + 0–25 % jitter, `WORKER_ID` in logs. Safe for N workers thanks to j.2. |
 | j.6 | Per-job provider latency log line (see below). |
+| l.4 | Anysite 429: bounded retry (`PROVIDER_MAX_ATTEMPTS`=4) with exponential backoff (2s, 4s, 8s; `Retry-After` honoured, clamped to `PROVIDER_BACKOFF_MAX_SECONDS`=60s). The heartbeat keeps the lease alive while waiting. Per-worker provider concurrency cap `MAX_CONCURRENT_PROVIDER_CALLS`=1 enforced by a semaphore. |
 
 ### Running 2–3 workers
 
@@ -150,8 +151,15 @@ running, that is ~10 min after the last beat.
 
 ### Tests
 
-`python -m unittest discover -s python/tests -v` — 14 tests, no MySQL and no network (fake DB
-cursor + mocked `requests.post`).
+`python -m unittest discover -s python/tests -v` — 19 tests (18 unit + 1 opt-in MySQL smoke
+skipped unless `PSB_TEST_MYSQL=1`), no network. The MySQL smoke test
+(`test_multiworker_mysql.py`, 3 real worker processes × 10 jobs) creates and drops its own
+database.
+
+Real-MySQL smoke run:
+`PSB_TEST_MYSQL=1 python -m unittest discover -s python/tests -p test_multiworker_mysql.py -v`
+(uses DB_HOST/DB_PORT/DB_USER/DB_PASSWORD/DB_NAME; defaults root@127.0.0.1, db
+`people_search_gui_worker_test`).
 
 ### Provider latency (j.6)
 

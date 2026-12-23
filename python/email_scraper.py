@@ -37,6 +37,19 @@ HEARTBEAT_INTERVAL_SECONDS = float(os.environ.get("HEARTBEAT_INTERVAL_SECONDS", 
 POLL_INTERVAL_SECONDS = float(os.environ.get("POLL_INTERVAL_SECONDS", "3"))
 WORKER_ID = os.environ.get("WORKER_ID", f"worker:{os.getpid()}")
 
+# 429 handling: bounded retry with exponential backoff. The heartbeat thread
+# keeps the reconciler's running lease alive while we wait, so the retries stay
+# inside the lease instead of tripping the timeout.
+PROVIDER_MAX_ATTEMPTS = int(os.environ.get("PROVIDER_MAX_ATTEMPTS", "4"))
+PROVIDER_BACKOFF_BASE_SECONDS = float(os.environ.get("PROVIDER_BACKOFF_BASE_SECONDS", "2"))
+PROVIDER_BACKOFF_MAX_SECONDS = float(os.environ.get("PROVIDER_BACKOFF_MAX_SECONDS", "60"))
+
+# Per-worker cap on concurrent provider calls (the poll loop is sequential, so
+# the effective concurrency is 1; the semaphore enforces the cap for any
+# concurrent path and for retries).
+MAX_CONCURRENT_PROVIDER_CALLS = int(os.environ.get("MAX_CONCURRENT_PROVIDER_CALLS", "1"))
+_PROVIDER_SLOTS = threading.BoundedSemaphore(max(1, MAX_CONCURRENT_PROVIDER_CALLS))
+
 DB_CONFIG = {
     "host": os.environ.get("DB_HOST", "127.0.0.1"),
     "user": os.environ.get("DB_USER", ""),
@@ -97,6 +110,16 @@ def call_prospeo_api(linkedin_url, match_type):
     raise ProviderError(f"Prospeo error: {error_code or 'unknown'}")
 
 
+def _retry_delay(attempt, retry_after=None):
+    delay = min(PROVIDER_BACKOFF_MAX_SECONDS, PROVIDER_BACKOFF_BASE_SECONDS * (2 ** (attempt - 1)))
+    if retry_after:
+        try:
+            delay = max(delay, min(PROVIDER_BACKOFF_MAX_SECONDS, float(retry_after)))
+        except (TypeError, ValueError):
+            pass
+    return delay
+
+
 def fetch_emails_from_anysite(linkedin_url):
     print(f"DEBUG: Calling Anysite API for URL: {linkedin_url}")
     url = "https://api.anysite.io/api/linkedin/user/email"
@@ -109,15 +132,24 @@ def fetch_emails_from_anysite(linkedin_url):
         "timeout": 300,
     }
 
-    try:
-        response = requests.post(url, json=payload, headers=headers, timeout=PROVIDER_TIMEOUT)
-    except requests.Timeout as e:
-        raise ProviderError(f"Anysite timeout after {PROVIDER_READ_TIMEOUT_SECONDS}s: {e}")
-    except requests.RequestException as e:
-        raise ProviderError(f"Anysite request failed: {e}")
+    response = None
+    for attempt in range(1, PROVIDER_MAX_ATTEMPTS + 1):
+        with _PROVIDER_SLOTS:
+            try:
+                response = requests.post(url, json=payload, headers=headers, timeout=PROVIDER_TIMEOUT)
+            except requests.Timeout as e:
+                raise ProviderError(f"Anysite timeout after {PROVIDER_READ_TIMEOUT_SECONDS}s: {e}")
+            except requests.RequestException as e:
+                raise ProviderError(f"Anysite request failed: {e}")
 
-    if response.status_code == 429:
-        raise ProviderError("Anysite rate limited (HTTP 429)")
+        if response.status_code == 429:
+            if attempt < PROVIDER_MAX_ATTEMPTS:
+                delay = _retry_delay(attempt, response.headers.get("Retry-After"))
+                print(f"DEBUG: Anysite rate limited (429), retry {attempt}/{PROVIDER_MAX_ATTEMPTS - 1} in {delay:.1f}s")
+                time.sleep(delay)
+                continue
+            raise ProviderError(f"Anysite rate limited (HTTP 429) after {PROVIDER_MAX_ATTEMPTS} attempts")
+        break
 
     if response.status_code != 200:
         raise ProviderError(f"Anysite HTTP {response.status_code}: {response.text[:200]}")
