@@ -1,5 +1,10 @@
 # Email Scraper Worker Analysis — v1.0 — agent007
 
+> **Status (2026-12-23):** the worker has been hardened (item j). The findings below
+> describe the pre-hardening script at `M:\Projects\python\emailscraper\email_scraper.py`;
+> the tracked copy is now `python/email_scraper.py` in this repo. See **Hardening (item j)**
+> at the end for what changed.
+
 **Date:** 2026-12-23
 **Subject:** `M:\Projects\python\emailscraper\email_scraper.py` (single script, not a git repo, 9,625 bytes)
 **Scope:** READ-ONLY analysis. No Python code changed. Answers the four reviewer questions
@@ -101,3 +106,50 @@ released/captured (or that has no hold) is never revisited and stays `processing
 | Dies mid-job? | Row stuck `processing` forever; only the reconciler (while a hold is held) recovers it. |
 | Statuses vs reconciler | Worker writes `processing`/`completed`/`failed`; timeout branch covers `pending` + `processing`. `completed_at` is never written → `logCompletedAfterRelease` cannot see worker completions. |
 | Throughput | ≤ 20 jobs/min per worker (1 job per latency + 3 s); unbounded hang risk (no requests timeout). |
+
+---
+
+## Hardening (item j)
+
+The tracked worker now lives in the repo at `python/email_scraper.py`; the deployed copy at
+`M:\Projects\python\emailscraper\email_scraper.py` is kept byte-identical.
+
+**Secrets:** none in the repo. The script reads `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`,
+`DB_NAME`, `PROSPEO_API_KEY`, `ANY_SITE_ACCESS_TOKEN` from the environment. Set them before
+running (the old hardcoded values are on the owner rotation list).
+
+| Item | Change |
+|---|---|
+| j.1 | `requests.post(..., timeout=(10, 120))` on both providers; timeouts / 429 / HTTP errors raise `ProviderError` → job `failed` + `error_message`. |
+| j.2 | `claim_next_job()`: candidate SELECT then `UPDATE ... SET status='processing', progress=50, started_at=NOW(), updated_at=NOW() WHERE id=? AND status='pending'`; proceeds only when `rowcount == 1`. |
+| j.3 | `finish_job()`: every exit path writes `completed_at` and `updated_at`; failures write `error_message`; success clears it. Unhandled exceptions mark the claimed job `failed` — never left `processing`. |
+| j.4 | Heartbeat thread touches `updated_at` every `HEARTBEAT_INTERVAL_SECONDS` (default 30 s) while the provider call runs, so the reconciler's 10-minute running lease reflects liveness. |
+| j.5 | `main()` loop with `POLL_INTERVAL_SECONDS` (default 3 s) + 0–25 % jitter, `WORKER_ID` in logs. Safe for N workers thanks to j.2. |
+| j.6 | Per-job provider latency log line (see below). |
+
+### Running 2–3 workers
+
+Workers are stateless and claim atomically, so run as many as the provider rate limit allows:
+
+```bash
+# Linux / WSL — three workers in the background
+WORKER_ID=w1 python python/email_scraper.py &
+WORKER_ID=w2 python python/email_scraper.py &
+WORKER_ID=w3 python python/email_scraper.py &
+```
+
+```powershell
+# Windows PowerShell — one worker per window
+$env:WORKER_ID = "w1"; python python\email_scraper.py
+```
+
+Set the DB and provider env vars once (in the shell or a `.env` loader you control; do not commit
+it). A worker that dies mid-job leaves the row `processing`; the Laravel reconciler recovers it
+once the running lease (`max(started_at, updated_at) + 10 min`) expires — with the heartbeat
+running, that is ~10 min after the last beat.
+
+### Tests
+
+`python -m unittest discover -s python/tests -v` — 14 tests, no MySQL and no network (fake DB
+cursor + mocked `requests.post`).
+

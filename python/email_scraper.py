@@ -32,6 +32,11 @@ PROVIDER_TIMEOUT = (PROVIDER_CONNECT_TIMEOUT_SECONDS, PROVIDER_READ_TIMEOUT_SECO
 # alive for long calls without extending it for a dead worker.
 HEARTBEAT_INTERVAL_SECONDS = float(os.environ.get("HEARTBEAT_INTERVAL_SECONDS", "30"))
 
+# Polling loop: N copies of this script can run at once (the claim is atomic).
+# A little jitter keeps them from polling in lockstep.
+POLL_INTERVAL_SECONDS = float(os.environ.get("POLL_INTERVAL_SECONDS", "3"))
+WORKER_ID = os.environ.get("WORKER_ID", f"worker:{os.getpid()}")
+
 DB_CONFIG = {
     "host": os.environ.get("DB_HOST", "127.0.0.1"),
     "user": os.environ.get("DB_USER", ""),
@@ -294,7 +299,15 @@ def _process_claimed_job(connection, cursor, job_id, match_type, job):
         finish_job(connection, cursor, job_id, "failed", "No email found for person")
 
 
-if __name__ == "__main__":
+def main():
+    print(f"[{datetime.now()}] {WORKER_ID} started (poll every {POLL_INTERVAL_SECONDS}s)")
     while True:
-        process_pending_jobs()
-        time.sleep(3)
+        try:
+            process_pending_jobs()
+        except Exception as e:
+            print(f"[{datetime.now()}] {WORKER_ID} loop error: {e}")
+        time.sleep(POLL_INTERVAL_SECONDS + random.uniform(0, POLL_INTERVAL_SECONDS * 0.25))
+
+
+if __name__ == "__main__":
+    main()

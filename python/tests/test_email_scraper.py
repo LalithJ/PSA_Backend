@@ -328,6 +328,33 @@ class EmailScraperTest(unittest.TestCase):
         self.assertGreaterEqual(len(beats), 2, 'expected repeated heartbeats, got ' + str(len(beats)))
         self.assertEqual("completed", self.db.jobs[8]["status"])
 
+    # --- item j.5: N workers -----------------------------------------------
+
+    def test_n_workers_claim_distinct_jobs(self):
+        for i in range(1, 4):
+            self.db.add_job(i)
+
+        claimed = []
+        lock = threading.Lock()
+
+        def worker():
+            conn = self.db.connection()
+            job = self.mod.claim_next_job(conn.cursor(), conn)
+            with lock:
+                claimed.append(job["id"] if job else None)
+
+        threads = [threading.Thread(target=worker) for _ in range(5)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        got = sorted(c for c in claimed if c is not None)
+        self.assertEqual([1, 2, 3], got, 'each job must be claimed exactly once')
+        self.assertEqual(2, claimed.count(None), 'the other workers find nothing to claim')
+        for job in self.db.jobs.values():
+            self.assertEqual('processing', job['status'])
+
 
 if __name__ == "__main__":
     unittest.main()
