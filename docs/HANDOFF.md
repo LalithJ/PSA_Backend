@@ -4,7 +4,7 @@
 
 Repo: M:\\Projects\\Laravel\\PSA\\PSA\_Updated\_Version\\psb
 
-Branch: audit/credit-flow-verification (unpushed; latest commit 343cccb)
+Branch: audit/credit-flow-verification (unpushed; latest commit 9e4c2d3)
 
 
 
@@ -75,6 +75,30 @@ Task 2 (fixes), commits on this branch:
 &#x20;         (25add58): RevealConcurrencyTest (20 discovery @ 1 credit; capture vs release).
 
 &#x20;      3. logCompletedAfterRelease() wrapped in try/catch + cache-failure regression test (43e8700).
+
+\[x] j. Harden email\_scraper.py: DONE (c3a95c0, ff79eaf, e480027, a810558, 7e0c1a7, 0fbcb17).
+
+&#x20;      Tracked copy: python/email\_scraper.py (+ python/tests, 14 unittest cases, no MySQL/network);
+
+&#x20;      deployed copy at M:\Projects\python\emailscraper\email\_scraper.py mirrored byte-identical.
+
+&#x20;      j.1 requests timeout (connect 10s, read 120s) + ProviderError -> failed + error\_message;
+
+&#x20;      j.2 atomic claim (conditional UPDATE, rowcount==1); j.3 completed\_at on every exit path,
+
+&#x20;      error\_message on failure, unhandled exceptions -> failed; j.4 heartbeat touches updated\_at;
+
+&#x20;      j.5 N-worker poll loop (jitter, WORKER\_ID) + run docs; j.6 latency\_ms log per job
+
+&#x20;      (no worker logs existed -> p50/p95 NOT AVAILABLE). Secrets are env-only (DB\*, PROSPEO\_API\_KEY,
+
+&#x20;      ANY\_SITE\_ACCESS\_TOKEN); no real secrets in the repo. Run tests:
+
+&#x20;      python -m unittest discover -s python/tests -v.
+
+\[x] k. 20-different-contacts-at-1-credit parallel test: DONE (9e4c2d3). RevealConcurrencyTest:
+
+&#x20;      1 job, 1 hold, 1x202 + 19x403, 20 distinct child PIDs.
 
 
 
