@@ -612,6 +612,59 @@ class RevealHoldTest extends TestCase
         $this->assertSame('held', CreditHold::where('holdable_id', $freshJob->id)->value('status'));
     }
 
+    public function test_two_users_share_one_open_job_and_each_gets_their_own_hold(): void
+    {
+        $a = $this->makeUser(1);
+        $b = $this->makeUser(1);
+        $person = $this->makePerson();
+
+        $this->reveal($a, $person)->assertStatus(202);
+        \Illuminate\Support\Facades\Auth::guard('sanctum')->forgetUser();
+        $this->reveal($b, $person)->assertStatus(202);
+
+        $this->assertSame(1, EmailScraperJob::count(), 'one open job for the person/type');
+        $this->assertSame(2, CreditHold::count(), 'one hold per user on the same job');
+        $this->assertSame(0, (int) $a->fresh()->reveal_monthly_credits);
+        $this->assertSame(0, (int) $b->fresh()->reveal_monthly_credits);
+
+        // A third call by user A is idempotent (no extra hold).
+        $this->reveal($a, $person)->assertStatus(202);
+        $this->assertSame(2, CreditHold::count());
+
+        // Worker finishes: both holds are captured, both users get a reveal.
+        $person->update(['email' => 'found@example.com']);
+        EmailScraperJob::query()->update(['status' => 'completed', 'progress' => 100, 'completed_at' => now()]);
+
+        $this->reconcile();
+
+        $this->assertSame('captured', CreditHold::where('user_id', $a->id)->firstOrFail()->status);
+        $this->assertSame('captured', CreditHold::where('user_id', $b->id)->firstOrFail()->status);
+        $this->assertSame(2, RevealedContact::count());
+        $this->assertSame(0, (int) $a->fresh()->reveal_monthly_credits);
+        $this->assertSame(0, (int) $b->fresh()->reveal_monthly_credits);
+    }
+
+    public function test_two_users_shared_job_failure_releases_each_hold_once(): void
+    {
+        $a = $this->makeUser(1);
+        $b = $this->makeUser(1);
+        $person = $this->makePerson();
+
+        $this->reveal($a, $person)->assertStatus(202);
+        \Illuminate\Support\Facades\Auth::guard('sanctum')->forgetUser();
+        $this->reveal($b, $person)->assertStatus(202);
+
+        EmailScraperJob::query()->update(['status' => 'failed', 'progress' => 100]);
+
+        $this->reconcile();
+
+        $this->assertSame('released', CreditHold::where('user_id', $a->id)->firstOrFail()->status);
+        $this->assertSame('released', CreditHold::where('user_id', $b->id)->firstOrFail()->status);
+        $this->assertSame(1, (int) $a->fresh()->reveal_monthly_credits);
+        $this->assertSame(1, (int) $b->fresh()->reveal_monthly_credits);
+        $this->assertSame(0, RevealedContact::count());
+    }
+
     public function test_queued_job_keeps_the_queued_ttl_and_survives_past_fifteen_minutes(): void
     {
         $user = $this->makeUser(5);

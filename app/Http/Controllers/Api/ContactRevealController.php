@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api;
  
 use App\Http\Controllers\Controller;
+use App\Models\CreditHold;
 use App\Models\EmailScraperJob;
  use Illuminate\Http\Request;
  use App\Models\RevealedContact;
@@ -163,19 +164,35 @@ use Illuminate\Support\Str;
             }
 
             // 🔒 DUPLICATE JOB PREVENTION (Same user, same person, same type)
-            $existingJob = \App\Models\EmailScraperJob::where('user_id', $user->id)
-                ->where('match_type', $type)
+            // Person-level dedup: at most ONE open email_scraper_jobs row per
+            // (person_id, type), shared across users. Lock the person row so
+            // concurrent discoveries for the same person serialise (the user
+            // lock is held first, then the person lock).
+            Person::where('id', $person->id)->lockForUpdate()->first();
+
+            $openJob = EmailScraperJob::where('match_type', $type)
                 ->where('search_params->person_id', $person->id)
                 ->whereIn('status', ['pending', 'processing'])
+                ->lockForUpdate()
                 ->first();
 
-            if ($existingJob) {
-                return response()->json([
-                    'success' => true,
-                    'type' => 'scraper_triggered',
-                    'jobUuid' => $existingJob->job_uuid,
-                    'message' => 'Job already in progress.'
-                ], 202);
+            // This user already holds a credit on the open job -> idempotent 202.
+            if ($openJob) {
+                $ownHold = CreditHold::where('user_id', $user->id)
+                    ->where('wallet', 'reveal')
+                    ->where('status', CreditHold::STATUS_HELD)
+                    ->where('holdable_type', EmailScraperJob::class)
+                    ->where('holdable_id', $openJob->id)
+                    ->first();
+
+                if ($ownHold) {
+                    return response()->json([
+                        'success' => true,
+                        'type' => 'scraper_triggered',
+                        'jobUuid' => $openJob->job_uuid,
+                        'message' => 'Job already in progress.'
+                    ], 202);
+                }
             }
 
             // 💳 CREDIT CHECK
@@ -193,6 +210,12 @@ use Illuminate\Support\Str;
 
  
              // 🚀 TRIGGER EMAIL/PHONE SCRAPER JOB
+             if ($openJob) {
+                 // Another user's job is already running for this person/type:
+                 // reuse it and reserve THIS user's own credit on it.
+                 $job = $openJob;
+                 $jobUuid = $job->job_uuid;
+             } else {
              $jobUuid = (string) Str::uuid();
 
              $job = EmailScraperJob::create([
@@ -209,6 +232,7 @@ use Illuminate\Support\Str;
                      'target_type' => $type
                  ],
              ]);
+             }
 
              // 💳 RESERVE ONE CREDIT NOW (hold -> capture on found, release on
              // fail/timeout). Without this a user with 1 credit could trigger
@@ -246,8 +270,7 @@ use Illuminate\Support\Str;
       */
      private function activeHold(int $userId, Person $person, string $type): ?\App\Models\CreditHold
      {
-         $jobIds = EmailScraperJob::where('user_id', $userId)
-             ->where('match_type', $type)
+         $jobIds = EmailScraperJob::where('match_type', $type)
              ->where('search_params->person_id', $person->id)
              ->pluck('id');
 

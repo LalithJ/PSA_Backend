@@ -351,6 +351,27 @@ PHP;
         $this->assertCount(20, array_unique($pids), 'expected 20 distinct child PIDs');
     }
 
+    public function test_parallel_two_users_same_person_share_one_job_with_two_holds(): void
+    {
+        $a = $this->user(1);
+        $b = $this->user(1);
+        $person = $this->person();
+
+        $results = $this->spawnParallel([
+            ['kind' => 'http', 'uri' => "/api/people/{$person->id}/reveal", 'token' => $a->createToken('t')->plainTextToken, 'body' => ['type' => 'email']],
+            ['kind' => 'http', 'uri' => "/api/people/{$person->id}/reveal", 'token' => $b->createToken('t')->plainTextToken, 'body' => ['type' => 'email']],
+        ]);
+
+        foreach ($results as $i => $r) {
+            $this->assertSame(202, $r['status'] ?? null, 'child ' . $i . ': ' . json_encode($r));
+        }
+
+        $this->assertSame(1, EmailScraperJob::count(), 'one open job per (person, type), shared by both users');
+        $this->assertSame(2, CreditHold::count(), 'each user has their own hold on that job');
+        $this->assertSame(0, (int) $a->fresh()->reveal_monthly_credits);
+        $this->assertSame(0, (int) $b->fresh()->reveal_monthly_credits);
+    }
+
     public function test_parallel_capture_vs_release_on_the_same_hold_never_double_credits(): void
     {
         $user = $this->user(1);
