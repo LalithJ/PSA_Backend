@@ -111,3 +111,16 @@ defect does not exist / works correctly) · PARTIAL · NOT TESTED.
 - Local MySQL (Laragon 8.4) was not running at session start; started with
   `mysqld.exe --defaults-file=...\my.ini`. Test DB `people_search_gui_test`.
 - Only files added: `tests/Feature/KnownIssueReproTest.php`, this doc.
+- **Full suite:** `php vendor/bin/phpunit` → **369 tests, 2176 assertions, OK, exit 0**
+  (8:54; 1 PHPUnit deprecation, pre-existing).
+
+## Handoff status
+
+- **Done:** Task 1 verification (A–F). 15 reproducers under `@group known-issue`
+  committed in `378e1c6`; full suite green. No app code changed.
+- **Open:** Task 2 fixes (7 items) await reviewer confirmation. Unconfirmed items 7
+  (atomic stale-'received' claim — already present in `JvzooIpnController::claimStaleEvent`,
+  `jvzoo:events` command exists, strict payload alerts exist, `docs/JVZOO_FIRST_SALES.md`
+  exists — needs reviewer re-check).
+- **Next:** on reviewer go-ahead, Task 2 item 1 (BILL `$base` inside the lock) with a
+  two-process test; then items 2–6.
