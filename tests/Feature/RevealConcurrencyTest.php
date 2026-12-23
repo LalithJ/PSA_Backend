@@ -173,7 +173,7 @@ if (\$startAt !== '') { \$w = ((float) \$startAt) - microtime(true); if (\$w > 0
 ], \$body);
 try {
     \$response = \$kernel->handle(\$request);
-    echo json_encode(['status' => \$response->getStatusCode(), 'body' => \$response->getContent()]);
+    echo json_encode(['status' => \$response->getStatusCode(), 'body' => \$response->getContent(), 'pid' => getmypid()]);
     \$kernel->terminate(\$request, \$response);
 } catch (Throwable \$e) {
     echo json_encode(['status' => 0, 'error' => get_class(\$e) . ': ' . \$e->getMessage()]);
@@ -190,7 +190,7 @@ if (\$startAt !== '') { \$w = ((float) \$startAt) - microtime(true); if (\$w > 0
 \$kernel->bootstrap();
 try {
     \$exit = Illuminate\\Support\\Facades\\Artisan::call(\$command);
-    echo json_encode(['exit' => \$exit, 'out' => Illuminate\\Support\\Facades\\Artisan::output()]);
+    echo json_encode(['exit' => \$exit, 'out' => Illuminate\\Support\\Facades\\Artisan::output(), 'pid' => getmypid()]);
 } catch (Throwable \$e) {
     echo json_encode(['exit' => -1, 'error' => get_class(\$e) . ': ' . \$e->getMessage()]);
 }
@@ -281,6 +281,11 @@ PHP;
         $this->assertSame(0, (int) $user->fresh()->reveal_monthly_credits);
         $this->assertSame(['202' => 20], $statuses, 'every request must be 202 (already in progress)');
         $this->assertArrayNotHasKey('0', $statuses, 'child process crashed: ' . json_encode($results));
+
+        // These are real OS processes, not sequential calls in one PHP process.
+        $pids = array_map(fn ($r) => (int) ($r['pid'] ?? 0), $results);
+        $this->assertCount(20, array_unique($pids), 'expected 20 distinct child PIDs, got ' . json_encode($pids));
+        $this->assertNotContains(getmypid(), $pids, 'children must not be the test process itself');
     }
 
     public function test_parallel_capture_vs_release_on_the_same_hold_never_double_credits(): void
@@ -310,6 +315,10 @@ PHP;
 
         $this->assertArrayNotHasKey('error', $results[0]);
         $this->assertArrayNotHasKey('error', $results[1]);
+
+        // The two sides ran in two distinct child processes (a real race, not sequential).
+        $this->assertNotSame((int) ($results[0]['pid'] ?? 0), (int) ($results[1]['pid'] ?? 0), 'both sides must be separate processes');
+        $this->assertNotSame(getmypid(), (int) ($results[0]['pid'] ?? 0));
 
         // Invariant: either captured (0 credits, 1 reveal) or released (1 credit,
         // 0 reveals) — never both, never neither.
