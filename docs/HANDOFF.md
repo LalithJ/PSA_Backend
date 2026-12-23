@@ -62,23 +62,19 @@ Task 2 (fixes), commits on this branch:
 
 \[x] h. Repo hygiene: DONE. database/database.sqlite and backups/*.sql were already untracked + ignored (database/.gitignore, /backups/). Untracked via git rm --cached + added to .gitignore: _ide_helper.php, _ide_helper_models.php, local_schema.json, _l0_laravel_tests.txt, database/schema/mysql-schemaBack.zip, database/schema/mysql-schema.old.sql, tests/_dbdiag.php. Deleted the 0-byte stray `store($request`. Kept database/schema/mysql-schema.sql (Laravel schema dump, loaded by migrate).
 
-\[ ] i. Still owed to the reviewer:
+\[x] i. Reviewer follow-ups: DONE.
 
-&#x20;      1. email\_scraper.py (Python discovery worker): how it claims a job (atomic?), what happens
+&#x20;      1. email\_scraper.py answers: docs/EMAIL\_SCRAPER\_WORKER\_ANALYSIS.md (e5933bd). Claim is NOT
 
-&#x20;         if it dies mid-job, which email\_scraper\_jobs statuses it writes (does the reconciler's
+&#x20;         atomic; death leaves the row `processing` forever; writes processing/completed/failed and
 
-&#x20;         timeout branch cover all of them?), throughput per worker per minute.
+&#x20;         never completed\_at; throughput <= 20 jobs/min/worker.
 
-&#x20;      2. REAL parallel tests with two PHP processes (not sequential):
+&#x20;      2. Real two-process parallel tests verified and hardened to assert distinct child PIDs
 
-&#x20;         - 20 discovery requests with 1 reveal credit -> expect 1 hold, 1 job
+&#x20;         (25add58): RevealConcurrencyTest (20 discovery @ 1 credit; capture vs release).
 
-&#x20;         - capture vs release race on the same hold
-
-&#x20;      3. Small follow-up: wrap logCompletedAfterRelease() in try/catch (a cache failure must not
-
-&#x20;         abort the reconcile command).
+&#x20;      3. logCompletedAfterRelease() wrapped in try/catch + cache-failure regression test (43e8700).
 
 
 
