@@ -128,6 +128,39 @@ class AuthRegistrationTest extends TestCase
         ], $overrides);
     }
 
+    public function test_logout_revokes_a_bearer_token(): void
+    {
+        $user = User::create([
+            'name' => 'Logout', 'email' => 'logout@example.com', 'password' => bcrypt('x'),
+        ]);
+        $token = $user->createToken('test')->plainTextToken;
+
+        $this->assertDatabaseCount('personal_access_tokens', 1);
+
+        $this->withHeader('Authorization', 'Bearer ' . $token)
+            ->postJson('/api/logout')
+            ->assertOk();
+
+        $this->assertDatabaseCount('personal_access_tokens', 0);
+    }
+
+    public function test_logout_with_a_transient_token_does_not_crash(): void
+    {
+        $user = User::create([
+            'name' => 'Logout', 'email' => 'logout-cookie@example.com', 'password' => bcrypt('x'),
+        ]);
+
+        // Cookie/session auth: Sanctum resolves a TransientToken (no delete()).
+        $user->withAccessToken(new \Laravel\Sanctum\TransientToken());
+
+        $this->actingAs($user, 'sanctum')
+            ->postJson('/api/logout')
+            ->assertOk()
+            ->assertJsonPath('message', 'Logged out successfully');
+
+        $this->assertDatabaseCount('personal_access_tokens', 0);
+    }
+
     public function test_registration_is_closed_when_the_flag_is_off(): void
     {
         config(['auth.registration_enabled' => false]);

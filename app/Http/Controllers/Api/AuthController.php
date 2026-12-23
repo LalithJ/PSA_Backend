@@ -201,7 +201,12 @@ class AuthController extends Controller
 
     public function logout(Request $request): JsonResponse
     {
-        $request->user()->currentAccessToken()->delete();
+        $token = $request->user()?->currentAccessToken();
+
+        // Cookie/session auth resolves a TransientToken, which has no delete().
+        if ($token !== null && ! ($token instanceof \Laravel\Sanctum\TransientToken)) {
+            $token->delete();
+        }
 
         return response()->json([
             'message' => 'Logged out successfully'
