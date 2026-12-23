@@ -4,7 +4,7 @@
 
 Repo: M:\\Projects\\Laravel\\PSA\\PSA\_Updated\_Version\\psb
 
-Branch: audit/credit-flow-verification (unpushed; latest commit 14492ea)
+Branch: audit/credit-flow-verification (unpushed; latest commit 1ac33de + item v)
 
 
 
@@ -299,6 +299,22 @@ Task 2 (fixes), commits on this branch:
 &#x20;      + (14492ea) SubscriptionService::applySubscription had NO callers -> class deleted.
 
 &#x20;      Full PHP suite NOT re-run for t (per-item filters only).
+
+\[x] v. Verification (no code changes): DONE.
+
+&#x20;      PHP full suite (MySQL): 427 tests, 2582 assertions, OK, exit 0 (10:58), 1 pre-existing
+
+&#x20;      PHPUnit deprecation. Python: 19 tests OK (1 skipped) + PSB\_TEST\_MYSQL=1 smoke 1 OK.
+
+&#x20;      Scratch DB people\_search\_gui\_scratch (root-created, lalith granted): migrate:fresh --seed
+
+&#x20;      exit 0 (plans + 7 top-up + 5 people seeded); artisan about exit 0; route:list exit 0 (41
+
+&#x20;      routes). Git: branch audit/credit\-flow\-verification, no upstream, 61 ahead / 0 behind
+
+&#x20;      origin/main, not on origin; tag archive/stripe\-subscriptions\-2026\-12 at d9481ba is on
+
+&#x20;      origin; 10 commits after the tag unpushed; working tree clean.
 
 
 
