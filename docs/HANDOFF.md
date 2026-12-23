@@ -4,7 +4,7 @@
 
 Repo: M:\\Projects\\Laravel\\PSA\\PSA\_Updated\_Version\\psb
 
-Branch: audit/credit-flow-verification (unpushed; latest commit 9e4c2d3)
+Branch: audit/credit-flow-verification (unpushed; latest commit 100a095)
 
 
 
@@ -99,6 +99,28 @@ Task 2 (fixes), commits on this branch:
 \[x] k. 20-different-contacts-at-1-credit parallel test: DONE (9e4c2d3). RevealConcurrencyTest:
 
 &#x20;      1 job, 1 hold, 1x202 + 19x403, 20 distinct child PIDs.
+
+\[x] l. Flake hunt + multi-worker + late completion + 429: DONE.
+
+&#x20;      1. (54b5ec6) docs/FLAKE\_20\_DISCOVERY\_INVESTIGATION.md: NOT a DB deadlock (InnoDB status
+
+&#x20;         clean). Cause: childScript() rewrote one shared temp PHP file 20x (truncate+write);
+
+&#x20;         a child reading it in the truncate window ran an empty file -> exit 0, no output.
+
+&#x20;         Test-harness fix only (write once + atomic rename). 30/30 passes after.
+
+&#x20;      2. (e6737fb) python/tests/test\_multiworker\_mysql.py: 10 jobs, 3 real worker processes,
+
+&#x20;         fake sleeping provider -> each job processed exactly once (opt-in PSB\_TEST\_MYSQL=1).
+
+&#x20;      3. (aebedeb) RevealHoldTest E2E: lease timeout -> failed + refund; in-flight worker then
+
+&#x20;         writes completed + completed\_at; refund stands, no reveal, log fires once.
+
+&#x20;      4. (100a095) 429: bounded retry (4 attempts, 2/4/8s backoff, Retry-After clamped to 60s)
+
+&#x20;         inside the lease; per-worker provider concurrency cap (MAX\_CONCURRENT\_PROVIDER\_CALLS=1).
 
 
 
