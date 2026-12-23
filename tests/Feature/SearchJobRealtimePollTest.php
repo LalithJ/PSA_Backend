@@ -694,6 +694,14 @@ class SearchJobRealtimePollTest extends TestCase
         $this->assertSame(SearchJob::STATUS_SUCCEEDED, $out['status']);
     }
 
+    public function test_stale_default_has_a_margin_over_the_provider_max_wait(): void
+    {
+        // The provider service times a job out at JOB_MAX_WAIT_SEC (1800 s). The
+        // Laravel stale fence must be strictly larger so a legitimate job is never
+        // cut off by the reconciler.
+        $this->assertGreaterThan(1800, (int) config('searchjobs.stale_job_age_seconds'));
+    }
+
     public function test_importer_failure_is_counted_and_fails_terminally_after_the_limit(): void
     {
         $user = $this->user();

@@ -81,7 +81,7 @@ Rollback notes:
 | `PROVIDER_SERVICE_TOKEN` (or `API_LAYER_INTERNAL_TOKEN`) | **required** | Token for the Python provider service (`config/searchjobs.php` → `provider_service_token`). |
 | `SEARCH_JOBS_BASE_URL`, `PROVIDER_SERVICE_BASE_URL`, `SEARCH_JOBS_PROVIDER_TIMEOUT`, `PROVIDER_SERVICE_TIMEOUT` | as before | Unchanged defaults (`127.0.0.1:9800`, `127.0.0.1:9900`, 15 s). |
 | `SEARCH_JOBS_PROVIDER_CLIENT` | optional | Defaults to `PythonProviderServiceClient`. |
-| `SEARCH_JOBS_STALE_AGE` | optional | Default 3600 s — fence for stuck active jobs. |
+| `SEARCH_JOBS_STALE_AGE` | optional | Default 2400 s (above provider JOB_MAX_WAIT_SEC=1800 s) — fence for stuck active jobs. |
 
 Operational after deploy:
 

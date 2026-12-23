@@ -47,7 +47,11 @@ return [
     | Reconciler (L4 runner) defaults
     |--------------------------------------------------------------------------
     */
-    'stale_job_age_seconds' => (int) env('SEARCH_JOBS_STALE_AGE', 60 * 30), // fence stuck active jobs to failed (30 min)
+    // Fence stuck active jobs to failed. Must stay ABOVE the provider service's own
+    // job timeout (psa_api_layer JOB_MAX_WAIT_SEC = 1800 s) plus a margin for submit
+    // latency and poll cadence, otherwise a legitimate long search is cut off before
+    // the service reports its terminal state. Observed max on the dev DB: 450 s.
+    'stale_job_age_seconds' => (int) env('SEARCH_JOBS_STALE_AGE', 60 * 40), // 2400 s (40 min)
 
     // Importer failures are counted on the attempt; the job fails terminally
     // after this many consecutive failed import ticks (a poison record cannot
