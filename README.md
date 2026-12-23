@@ -16,6 +16,8 @@ and DB-driven plans.
 > entitlements, scraper-job dedup). Treat it as the canonical reference; this README
 > is an operational overview and index.
 
+> **Billing:** Stripe = top-ups only. Main plans = JVZoo only. Do not re-add Stripe subscriptions. See `docs/DECISIONS.md`.
+
 ---
 
 ## Stack

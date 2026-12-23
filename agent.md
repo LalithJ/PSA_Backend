@@ -1,6 +1,8 @@
 Special note: All following tasks are completed. This is for reference purpose so we have an anchor point where we left. 
 Project Dir : M:\Projects\Laravel\PSA\PSA_Updated_Version\psb
 
+DECISION (2026-12-23): Stripe = top-ups only. Main plans = JVZoo only. Do not re-add Stripe subscriptions. See docs/DECISIONS.md.
+
 FROZEN ANCHOR (2026-08-11, refrozen 2026-09-01):
 State is a verified baseline. Dual credit wallets (reveal + AI-gen) + Stripe-ready
 

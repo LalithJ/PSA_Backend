@@ -20,6 +20,8 @@ code and diffs, and checks the evidence in your reports.
 
 \## Settled decisions (do not reopen)
 
+\- Stripe = top-ups only. Main plans = JVZoo only. Do not re-add Stripe subscriptions.
+
 \- JVZoo is the only way to buy plans. Registration closed. No free plan.
 
 \- Starter 463081: $3 / 7 days, then $15/month. Pro upsell 470785: $39/month (cancels Starter).
@@ -247,6 +249,22 @@ Task 2 (fixes), commits on this branch:
 &#x20;         legitimate job. Default raised to 2400 s (1800 + 600 margin); config comment + doc
 
 &#x20;         updated; test asserts default > 1800.
+
+\[x] u. Retire Stripe subscriptions (plans = JVZoo only; Stripe = top-ups only): DONE (aeb69f5).
+
+&#x20;      Archive tag: archive/stripe\-subscriptions\-2026\-12 (on d9481ba, pre\-removal HEAD).
+
+&#x20;      Removed SubscriptionService::subscribe/createPayment, StripeWebhookController::fulfilSubscription,
+
+&#x20;      config stripe *_subscription keys + their tests. PUT /api/user/subscription -> 403
+
+&#x20;      'Plan changes are handled through JVZoo' (admin or not, Stripe never called). Subscription/
+
+&#x20;      invoice/customer.subscription events apply no plan -> unfulfilled row + OPS alert + 200.
+
+&#x20;      Top\-up checkout/webhook + JVZoo IPN untouched. DB columns kept (deprecated in docs).
+
+&#x20;      Decision recorded in docs/DECISIONS.md + agent.md + README.md + this file + tag/commit messages.
 
 
 
