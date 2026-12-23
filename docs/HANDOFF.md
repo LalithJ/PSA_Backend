@@ -4,7 +4,7 @@
 
 Repo: M:\\Projects\\Laravel\\PSA\\PSA\_Updated\_Version\\psb
 
-Branch: audit/credit-flow-verification (unpushed; latest commit 951d1f7)
+Branch: audit/credit-flow-verification (unpushed; latest commit f8b9a3e)
 
 
 
@@ -173,6 +173,24 @@ Task 2 (fixes), commits on this branch:
 &#x20;      FULL PHP suite: 407 tests, 2474 assertions, OK, exit 0 (10:49).
 
 &#x20;      Python: 19 tests OK (1 skipped, opt-in MySQL); MySQL smoke 1 test OK.
+
+\[x] q. Harden the item-o webhook check: DONE (f8b9a3e).
+
+&#x20;      Line-items lookup failure (network/rate limit/missing secret) now throws -> handle()
+
+&#x20;      releases the event claim + returns 5xx (no dead-letter); only a successful lookup
+
+&#x20;      with a different price id dead-letters. Compares amount\_subtotal (not amount\_total)
+
+&#x20;      to price*100 and requires currency usd (reasons: price/currency/amount\_mismatch).
+
+&#x20;      Tests: lookup exception -> 5xx, no credit, no unfulfilled, claim released, retry
+
+&#x20;      credits once; discounted session (subtotal 900, total 500) credits; wrong currency ->
+
+&#x20;      unfulfilled currency\_mismatch. StripeCheckoutWebhookTest 29 tests, 132 assertions OK.
+
+&#x20;      Full PHP suite NOT re-run after q (last full run: 407 tests OK at item o).
 
 
 
