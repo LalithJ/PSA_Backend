@@ -52,11 +52,13 @@
    - `sk_test_...` → secret key
    - (`whsec_...` comes after you create the webhook endpoint — Step 4)
 
-### 3b. Create ONE top-up price (one-time)
-1. **Products** → **+ Add product** → e.g. "Reveal Credits — 200".
-2. Under **Pricing** → **One-time** → Price **$70.00** (matches the seeded packages catalog).
-3. Copy the resulting `price_...` id (one-time).
-
+### 3b. Create the top-up prices (one-time)
+Create all 7 prices from the final catalog in docs/TOPUP_PACKAGES_RUNBOOK.md
+(reveal 50/100/300/1000 at $5/$9/$25/$75; ai_gen 200/600/2000 at $5/$7/$16).
+1. **Products**  **+ Add product**  e.g. "Reveal Credits - 50".
+2. Under **Pricing**  **One-time**  Price **$5.00**.
+3. Copy the resulting `price_...` id into the matching env var
+   (STRIPE_TOPUP_PRICE_REVEAL_50, ...), then run the seeder (section 6).
 ### 3c. Create ONE subscription price (recurring)
 1. **Products** → **+ Add product** → e.g. "Pro".
 2. Under **Pricing** → **Recurring** → Monthly → **$49.00** (matches plan `price`).
@@ -111,37 +113,32 @@ sudo systemctl restart php-worker   # or supervisorctl restart, whichever applie
 
 ---
 
-## 6. Flip One Package + One Plan to Gateway Mode (SQL)
+## 6. Activate Top-Up Packages + Flip the Pro Plan to Gateway Mode
 
-Run against the server DB (`psa_backend`). Replace the price ids with the ones you created.
+Top-up packages are activated by their Stripe price ids + the seeder (no SQL edit):
+
+```bash
+# .env: STRIPE_TOPUP_PRICE_<WALLET>_<N>=price_... (see docs/TOPUP_PACKAGES_RUNBOOK.md)
+php artisan config:clear
+php artisan db:seed --class=TopupPackageSeeder --force
+```
+
+The seeder sets is_active=1 only for packages with a price id and deactivates the old six
+(kept for credit history).
+
+Subscription: Pro (monthly $49)  route through Stripe:
 
 ```sql
--- Top-up: Reveal 200 (one-time $70) → route through Stripe
-UPDATE topup_packages
-SET payment_gateway_required = 1,
-    stripe_price_id = 'price_REPLACE_WITH_REVEAL200'
-WHERE id = 3;   -- verify id: SELECT id,wallet,credits,price FROM topup_packages;
-
--- Subscription: Pro (monthly $49) → route through Stripe
 UPDATE subscription_plans
 SET payment_gateway_required = 1,
     stripe_monthly_price_id = 'price_REPLACE_WITH_PRO_MONTHLY'
 WHERE id = 2;   -- verify id: SELECT id,slug,price FROM subscription_plans;
 ```
-
-**Verify you changed the right rows first:**
-```sql
-SELECT id, name, wallet, credits, price, payment_gateway_required, stripe_price_id FROM topup_packages;
-SELECT id, slug, price, payment_gateway_required, stripe_monthly_price_id FROM subscription_plans;
-```
-
----
-
 ## 7. Test the End-to-End Flow
 
 ### 7a. Top-up (one-time payment)
 1. Browser → `https://dissemify.com/psa_app/credits`
-2. Buy **"Reveal Credits — 200"**.
+2. Buy **"Reveal Credits — 50"**.
 3. Page redirects to Stripe Checkout (test mode).
 4. Pay with the **Stripe test card:** `4242 4242 4242 4242`, any future expiry, any CVC, any ZIP.
 5. After payment → redirect back to `https://dissemify.com/psa_app/credits`.
