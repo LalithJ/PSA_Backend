@@ -414,7 +414,8 @@ class StripeCheckoutWebhookTest extends TestCase
                     'id' => 'cs_test_123',
                     'object' => 'checkout.session',
                     'payment_status' => 'paid',
-                    'amount_total' => 900,
+                    'amount_subtotal' => 900,
+                    'currency' => 'usd',
                     'line_items' => ['data' => [['price' => ['id' => 'price_reveal_100']]]],
                     'metadata' => [
                         'user_id' => (string) $user->id,
@@ -581,7 +582,8 @@ class StripeCheckoutWebhookTest extends TestCase
                     'id' => 'cs_test_ref_123',
                     'object' => 'checkout.session',
                     'payment_status' => 'paid',
-                    'amount_total' => 900,
+                    'amount_subtotal' => 900,
+                    'currency' => 'usd',
                     'line_items' => ['data' => [['price' => ['id' => 'price_reveal_100']]]],
                     'metadata' => [
                         'user_id' => (string) $user->id,
@@ -900,7 +902,8 @@ class StripeCheckoutWebhookTest extends TestCase
                     'id' => 'cs_test_123',
                     'object' => 'checkout.session',
                     'payment_status' => 'paid',
-                    'amount_total' => (int) round(((float) $package->price) * 100),
+                    'amount_subtotal' => (int) round(((float) $package->price) * 100),
+                    'currency' => 'usd',
                     'line_items' => ['data' => [['price' => ['id' => (string) $package->stripe_price_id]]]],
                     'metadata' => [
                         'user_id' => (string) $user->id,
@@ -1013,12 +1016,13 @@ class StripeCheckoutWebhookTest extends TestCase
 
     // ---- Payment verification (item o) -------------------------------------
 
-    private function topUpEventWith(User $user, TopupPackage $package, string $eventId, ?string $priceId, ?int $amountCents): array
+    private function topUpEventWith(User $user, TopupPackage $package, string $eventId, ?string $priceId, ?int $amountCents, string $currency = 'usd'): array
     {
         $session = [
             'id' => 'cs_test_verify',
             'object' => 'checkout.session',
             'payment_status' => 'paid',
+            'currency' => $currency,
             'metadata' => [
                 'user_id' => (string) $user->id,
                 'package_id' => (string) $package->id,
@@ -1029,7 +1033,7 @@ class StripeCheckoutWebhookTest extends TestCase
             $session['line_items'] = ['data' => [['price' => ['id' => $priceId]]]];
         }
         if ($amountCents !== null) {
-            $session['amount_total'] = $amountCents;
+            $session['amount_subtotal'] = $amountCents;
         }
 
         return [
@@ -1118,5 +1122,108 @@ class StripeCheckoutWebhookTest extends TestCase
         $this->assertSame(0, $user->fresh()->reveal_topup_credits);
         $this->assertDatabaseCount('credit_transactions', 0);
         $this->assertDatabaseCount('payment_unfulfilled_events', 1);
+    }
+
+    // ---- Hardening (item q) ------------------------------------------------
+
+    private function fakeLineItemsClient(callable $resolver): object
+    {
+        $sessions = new class($resolver) {
+            public function __construct(private $resolver) {}
+
+            public function allLineItems($sessionId, $params = null)
+            {
+                $ids = ($this->resolver)($sessionId);
+                $data = array_map(fn ($id) => (object) ['price' => (object) ['id' => $id]], (array) $ids);
+
+                return (object) ['data' => $data];
+            }
+        };
+
+        return (object) ['checkout' => (object) ['sessions' => $sessions]];
+    }
+
+    private function bindWebhookStripe(object $client): void
+    {
+        $this->app->bind(\App\Http\Controllers\Api\StripeWebhookController::class, function () use ($client) {
+            return new \App\Http\Controllers\Api\StripeWebhookController(
+                app(\App\Services\TopUpService::class),
+                app(\App\Services\SubscriptionService::class),
+                app(\App\Services\Payments\UnfulfilledPayments::class),
+                $client,
+            );
+        });
+    }
+
+    public function test_webhook_line_items_lookup_failure_returns_5xx_and_the_retry_credits_once(): void
+    {
+        $user = $this->makeUser();
+        $package = $this->makeTopupPackage();
+
+        // No line_items on the event -> the controller must call the Stripe API.
+        $event = $this->topUpEventWith($user, $package, 'evt_lookup_fail', null, 900);
+        $signed = $this->signedPayload($event);
+
+        $failLookup = true;
+        $this->bindWebhookStripe($this->fakeLineItemsClient(function () use (&$failLookup) {
+            if ($failLookup) {
+                throw new \RuntimeException('stripe network error');
+            }
+
+            return ['price_reveal_100'];
+        }));
+
+        $this->postRaw('/api/stripe/webhook', $signed['payload'], $signed['header'])->assertStatus(500);
+
+        $this->assertSame(0, $user->fresh()->reveal_topup_credits, 'lookup failure must not credit');
+        $this->assertDatabaseCount('credit_transactions', 0);
+        $this->assertDatabaseCount('payment_unfulfilled_events', 0);
+        $this->assertDatabaseCount('stripe_processed_events', 0);
+
+        // Stripe retries once the lookup works: credits exactly once.
+        $failLookup = false;
+
+        $this->postRaw('/api/stripe/webhook', $signed['payload'], $signed['header'])->assertOk();
+
+        $this->assertSame(100, $user->fresh()->reveal_topup_credits);
+        $this->assertDatabaseCount('credit_transactions', 1);
+        $this->assertDatabaseCount('payment_unfulfilled_events', 0);
+    }
+
+    public function test_webhook_discounted_session_with_the_right_subtotal_still_credits(): void
+    {
+        $user = $this->makeUser();
+        $package = $this->makeTopupPackage(); // $9.00 = 900 cents subtotal
+
+        $event = $this->topUpEventWith($user, $package, 'evt_discounted', 'price_reveal_100', 900);
+        $event['data']['object']['amount_total'] = 500; // coupon applied after subtotal
+        $event['data']['object']['total_details'] = ['amount_discount' => 400];
+        $signed = $this->signedPayload($event);
+
+        $this->postRaw('/api/stripe/webhook', $signed['payload'], $signed['header'])->assertOk();
+
+        $this->assertSame(100, $user->fresh()->reveal_topup_credits);
+        $this->assertDatabaseCount('credit_transactions', 1);
+        $this->assertDatabaseCount('payment_unfulfilled_events', 0);
+    }
+
+    public function test_webhook_wrong_currency_is_not_credited_and_dead_lettered(): void
+    {
+        $user = $this->makeUser();
+        $package = $this->makeTopupPackage();
+
+        $event = $this->topUpEventWith($user, $package, 'evt_wrong_currency', 'price_reveal_100', 900, 'eur');
+        $signed = $this->signedPayload($event);
+
+        $this->postRaw('/api/stripe/webhook', $signed['payload'], $signed['header'])->assertOk();
+
+        $this->assertSame(0, $user->fresh()->reveal_topup_credits);
+        $this->assertDatabaseCount('credit_transactions', 0);
+        $this->assertDatabaseHas('payment_unfulfilled_events', [
+            'provider' => 'stripe',
+            'event_id' => 'evt_wrong_currency',
+            'event_kind' => 'topup',
+            'reason' => 'currency_mismatch',
+        ]);
     }
 }

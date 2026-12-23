@@ -184,18 +184,23 @@ class StripeWebhookController extends Controller
         }
 
         // Payment verification: the session must have paid exactly this
-        // package's Stripe price and its catalog amount. A mismatch is never
-        // credited; it is logged, alerted and dead-lettered for manual review.
+        // package's Stripe price, its catalog subtotal (pre-discount/tax
+        // `amount_subtotal`) and USD. A mismatch is never credited; it is
+        // logged, alerted and dead-lettered for manual review.
         $expectedPriceId = trim((string) ($package->stripe_price_id ?? ''));
         $paidPriceId = $this->paidPriceId($session);
         $expectedCents = (int) round(((float) $package->price) * 100);
-        $paidCents = isset($session->amount_total) ? (int) $session->amount_total : null;
+        $paidCents = isset($session->amount_subtotal) ? (int) $session->amount_subtotal : null;
+        $currency = strtolower(trim((string) ($session->currency ?? '')));
 
         $priceMismatch = $expectedPriceId === '' || $paidPriceId === null || $paidPriceId !== $expectedPriceId;
         $amountMismatch = $paidCents === null || $paidCents !== $expectedCents;
+        $currencyMismatch = $currency !== 'usd';
 
-        if ($priceMismatch || $amountMismatch) {
-            $reason = $priceMismatch ? 'price_mismatch' : 'amount_mismatch';
+        if ($priceMismatch || $amountMismatch || $currencyMismatch) {
+            $reason = $priceMismatch
+                ? 'price_mismatch'
+                : ($currencyMismatch ? 'currency_mismatch' : 'amount_mismatch');
 
             Log::warning('Stripe webhook: top-up payment does not match the package; nothing credited.', [
                 'reason' => $reason,
@@ -206,7 +211,8 @@ class StripeWebhookController extends Controller
                 'expected_price_id' => $expectedPriceId ?: null,
                 'paid_price_id' => $paidPriceId,
                 'expected_amount_cents' => $expectedCents,
-                'paid_amount_total' => $paidCents,
+                'paid_amount_subtotal' => $paidCents,
+                'currency' => $currency ?: null,
             ]);
 
             $this->unfulfilled->record('stripe', $eventId, 'topup', [
@@ -219,7 +225,8 @@ class StripeWebhookController extends Controller
                     'expected_price_id' => $expectedPriceId ?: null,
                     'paid_price_id' => $paidPriceId,
                     'expected_amount_cents' => $expectedCents,
-                    'paid_amount_total' => $paidCents,
+                    'paid_amount_subtotal' => $paidCents,
+                    'currency' => $currency ?: null,
                 ],
                 'reason' => $reason,
             ]);
@@ -240,10 +247,13 @@ class StripeWebhookController extends Controller
     }
 
     /**
-     * The Stripe price id the customer actually paid, or null when unknown.
+     * The Stripe price id the customer actually paid, or null when the lookup
+     * succeeded but returned no price.
      *
      * The event payload does not expand `line_items`, so fall back to the
-     * Stripe API (allLineItems) when the session object has none.
+     * Stripe API (allLineItems) when the session object has none. A failed
+     * lookup throws (the caller releases the claim and returns 5xx so Stripe
+     * retries) - it is never treated as a price mismatch.
      */
     private function paidPriceId($session): ?string
     {
@@ -262,20 +272,17 @@ class StripeWebhookController extends Controller
             return null;
         }
 
-        try {
-            $client = $this->stripe ??= Cashier::stripe();
-            $list = $client->checkout->sessions->allLineItems($sessionId, ['limit' => 1]);
-            $data = $list->data ?? [];
-            $first = $data[0] ?? null;
-            $price = is_array($first) ? ($first['price'] ?? null) : ($first->price ?? null);
-            $id = is_array($price) ? ($price['id'] ?? null) : ($price->id ?? null);
+        // A lookup failure (network, rate limit, missing Stripe secret) is NOT
+        // a price mismatch: let the exception propagate so handle() releases the
+        // event claim and returns 5xx; Stripe then retries the delivery.
+        $client = $this->stripe ??= Cashier::stripe();
+        $list = $client->checkout->sessions->allLineItems($sessionId, ['limit' => 1]);
+        $data = $list->data ?? [];
+        $first = $data[0] ?? null;
+        $price = is_array($first) ? ($first['price'] ?? null) : ($first->price ?? null);
+        $id = is_array($price) ? ($price['id'] ?? null) : ($price->id ?? null);
 
-            return $id ? (string) $id : null;
-        } catch (\Throwable $e) {
-            report($e);
-
-            return null;
-        }
+        return $id ? (string) $id : null;
     }
 
     /**
