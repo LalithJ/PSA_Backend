@@ -565,16 +565,42 @@ class KnownIssueReproTest extends TestCase
         $this->assertSame(0, (int) $user->fresh()->reveal_monthly_credits);
     }
 
-    public function test_C_one_credit_held_by_running_discovery_blocks_direct_reveal_elsewhere(): void
+    public function test_C_zero_ai_credits_still_triggers_provider_calls(): void
     {
-        $user = $this->user(['reveal_monthly_credits' => 1]);
-        $a = $this->person();
-        $b = $this->person('known@example.com');
+        $user = $this->user(['ai_gen_monthly_credits' => 0, 'ai_gen_topup_credits' => 0]);
+        $person = $this->person('target@example.com');
 
-        $this->reveal($user, $a)->assertStatus(202); // holds the only credit
-        $this->reveal($user, $b)->assertStatus(403)->assertJsonPath('system', 'reveal');
+        $provider = new class implements AIProvider {
+            public int $calls = 0;
 
-        $this->assertSame(0, RevealedContact::count());
+            public function generate(string $systemInstructions, string $userPrompt): array
+            {
+                $this->calls++;
+
+                return ['subject' => 'S', 'body' => 'B', 'provider' => 'fake', 'model' => 'fake'];
+            }
+        };
+
+        $service = new MessageGenerationService(
+            $provider,
+            app(\App\Services\ContactMessageContextBuilder::class),
+            app(AiGenCreditService::class),
+        );
+
+        $failed = 0;
+        for ($i = 0; $i < 5; $i++) {
+            try {
+                $service->generate($user->fresh(), $person, 'target@example.com', 'hi', 'professional', 'short', 'manual', []);
+            } catch (\Throwable $e) {
+                $failed++;
+            }
+        }
+
+        // FINDING (cost abuse): a user with ZERO AI credits still reaches the
+        // paid provider on every request; the charge fails afterwards.
+        $this->assertSame(5, $provider->calls, '0 credits still made 5 provider calls');
+        $this->assertSame(5, $failed);
+        $this->assertSame(0, GeneratedMessage::count());
     }
 
     public function test_C_one_ai_credit_and_10_generates_make_10_provider_calls(): void

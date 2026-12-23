@@ -44,16 +44,19 @@ defect does not exist / works correctly) · PARTIAL · NOT TESTED.
 
 ## C. Concurrency / wasted work
 
-- **20 discovery requests, 1 credit:** `test_C_one_credit_and_20_discovery_requests_yield_one_job_one_hold`
-  → 1 job, 1 hold, 19 × 202 "already in progress", credits 0. (Sequential loop in the test;
-  true parallel is serialized by the `users` row lock in `processDiscovery()` — LIKELY,
-  not race-tested.)
-- **Running discovery + direct reveal elsewhere:** `test_C_one_credit_held_by_running_discovery_blocks_direct_reveal_elsewhere`
-  → **REPRODUCED**: the reserved credit makes the direct reveal of a different person 403.
+- **20 discovery requests, 1 credit:** now proven with **20 real PHP child processes**
+  (`tests/Feature/RevealConcurrencyTest::test_parallel_20_discovery_requests_at_one_credit_create_one_job_and_one_hold`):
+  all 20 return 202, **1 job, 1 hold, credits 0**. The `users` row lock in `processDiscovery()`
+  serializes them correctly.
+- **Running discovery + direct reveal elsewhere:** **EXPECTED BEHAVIOUR** (reclassified): the only
+  credit is reserved, so a direct reveal of another person returns 403. Test moved to
+  `RevealConcurrencyTest::test_expected_behavior_direct_reveal_elsewhere_is_blocked_while_the_only_credit_is_held`.
 - **1 AI credit + 10 generates:** `test_C_one_ai_credit_and_10_generates_make_10_provider_calls`
   → **REPRODUCED**: **10 provider calls** for 1 credit; 1 message, 9 × insufficient-credits
   failures after the provider already ran (`MessageGenerationService.php:71` provider call,
   `:82` charge).
+- **0 AI credits + 5 generates:** `test_C_zero_ai_credits_still_triggers_provider_calls`
+  → **REPRODUCED (cost abuse)**: 0 credits, 5 provider calls, 5 × 403, 0 messages.
 
 ## D. Reconciler resilience + scheduler overlap lock
 
@@ -84,11 +87,12 @@ defect does not exist / works correctly) · PARTIAL · NOT TESTED.
 
 - **No drift-check command:** `test_F_no_credit_drift_check_command_exists` → **REPRODUCED**:
   no artisan command name contains `credit` (no `credits:health`, no drift check).
-- **Capture + release on the same hold:** `test_F_capture_then_release_on_the_same_hold_is_idempotent`
-  and `test_F_release_then_capture_on_the_same_hold_is_idempotent` → **NOT REPRODUCED**
-  (works): both take `lockForUpdate()` on the hold row and re-check `status === held`;
-  second call returns null/false, no double refund. (Row-lock ordering verified in code;
-  not race-tested with two real connections.)
+- **Capture + release on the same hold (real parallel):**
+  `RevealConcurrencyTest::test_parallel_capture_vs_release_on_the_same_hold_never_double_credits`
+  → **NOT REPRODUCED** (works): a reveal request and `email-scraper:reconcile` run in two PHP
+  processes at the same instant; the hold row lock serializes them and the outcome is always
+  exactly one of captured (0 credits, 1 reveal) or released (1 credit, 0 reveals), with a refund
+  ledger row iff released. (Sequential variants remain in `KnownIssueReproTest`.)
 - **releaseHold with missing user:** `test_F_release_hold_for_missing_user_still_writes_a_refund_ledger_row`
   → **REPRODUCED**: `CreditService.php:214` guards the wallet increment with `if ($user)`
   but still inserts the `reveal_credit_refund` ledger row (:222). With the user row gone the
@@ -105,6 +109,29 @@ defect does not exist / works correctly) · PARTIAL · NOT TESTED.
 | Capture/release double-refund on same hold | `test_F_*_on_the_same_hold_is_idempotent` (×2) | NOT REPRODUCED — idempotent via row lock + status re-check |
 | Stuck `processing` search job after kill | `test_B_a_worker_that_dies_mid_flight_leaves_no_lease_and_job_stays_running` | NOT REPRODUCED — no `processing` status is written |
 | Repeated BILL stacks credits | `test_E_bill_sets_...` | NOT REPRODUCED — stays at plan amount |
+
+## Follow-up B — email_scraper.py discovery worker (read-only analysis)
+
+File: `M:\Projects\python\emailscraper\email_scraper.py` (single script, not a git repo).
+Contains hardcoded Prospeo key, Anysite token and DB password (lines 9–17) — rotate per the
+owner list; not reproduced here.
+
+| Question | Answer | Evidence |
+|---|---|---|
+| How does it claim a job? | **Not atomic.** Plain `SELECT * FROM email_scraper_jobs WHERE status='pending' ORDER BY id ASC LIMIT 1` (no `FOR UPDATE`, no `SKIP LOCKED`, no conditional UPDATE claim). The later `UPDATE ... SET status='processing' WHERE id=%s` has no `AND status='pending'` guard. | `process_pending_jobs()` |
+| Two workers? | Both can select the same pending row and both call the provider; last write wins. No unique/lease guard. | same |
+| Dies mid-job? | Row stays `processing` **forever** — the worker only ever selects `pending`, so it never retries a stuck job. No heartbeat, no lease, no reclaim. An exception is printed and swallowed, leaving `processing`. | `except Exception: print(...)` |
+| Statuses written | `processing` (progress 50), `completed` (100), `failed` (100). Never writes `error_message`, `completed_at`, or `started_at`. | `UPDATE email_scraper_jobs ...` |
+| What it writes on success | `people.email`/`people.phone` as a **JSON array string** (`json.dumps(list)`), e.g. `["a@b.com"]` — even for `phone`. | `db_value = json.dumps(discovered_value)` |
+| Early failure | No `leads` row for `linkedin_slug = person_id` → job `failed` with no error message. Dev DB: 647 / 1570 people join to `leads` (≈41%), so ~59% fail immediately. | `SELECT linkedin_url FROM leads WHERE linkedin_slug = %s` |
+| Reconciler timeout branch coverage | Covers `pending` **and** `processing` — but **only while a `held` hold exists** (`ReconcileEmailScraperJobs::reconcileOne`). Jobs whose hold was already released/captured (finding A), or jobs with no hold, are never revisited: they stay `processing` forever. | `ReconcileEmailScraperJobs.php` |
+| Throughput per worker | Single-threaded loop: one job per iteration, `time.sleep(3)` after each, plus provider latency (Anysite `timeout: 300`; 429 → `sleep(60)` then returns None → job failed). Upper bound ≈ 1 job / (latency + 3 s). | `if __name__ == '__main__': while True: process_pending_jobs(); time.sleep(3)` |
+
+Consequence for the hold model: a job that sits queued > hold TTL is refunded and marked
+`failed` by the reconciler; when the worker later completes it, the completion is silently
+dropped (finding A). The TTL split (Task 2) addresses the queued-vs-running distinction.
+
+---
 
 ## Notes / environment
 
