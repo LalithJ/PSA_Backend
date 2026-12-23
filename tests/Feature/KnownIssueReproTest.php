@@ -80,6 +80,7 @@ class KnownIssueReproTest extends TestCase
             $t->integer('ai_gen_topup_credits')->default(0);
             $t->timestamp('subscription_expires_at')->nullable();
             $t->timestamp('suspended_at')->nullable();
+            $t->string('suspended_reason', 16)->nullable();
             $t->string('subscription_source', 32)->nullable();
             $t->string('subscription_product_id', 64)->nullable();
             $t->string('jvzoo_bill_event_key', 64)->nullable();
@@ -743,14 +744,15 @@ class KnownIssueReproTest extends TestCase
         ]))->assertOk();
 
         $this->assertNotNull($user->fresh()->suspended_at, 'RFND suspends');
+        $this->assertSame('RFND', $user->fresh()->suspended_reason);
 
-        // FINDING: a later BILL clears suspended_at even though the suspension
-        // came from a refund (no suspended_reason column exists).
+        // Fixed: a later BILL does not lift a refund suspension (only INSF).
         $this->postIpn($this->ipnPayload([
             'ctransaction' => 'BILL', 'ctransreceipt' => 'RCPT-1', 'ctranstime' => '1700600000',
         ]))->assertOk();
 
-        $this->assertNull($user->fresh()->suspended_at, 'BILL un-suspended a refunded account');
+        $this->assertNotNull($user->fresh()->suspended_at, 'BILL must not un-suspend a refunded account');
+        $this->assertSame('RFND', $user->fresh()->suspended_reason);
 
         // last_credit_reset_at / ai_gen_last_reset_at are never written by BILL/SALE.
         $this->assertNull($user->fresh()->last_credit_reset_at);
@@ -842,3 +844,4 @@ class KnownIssueReproTest extends TestCase
         $this->assertSame(0, CreditTransaction::where('type', 'reveal_credit_refund')->where('user_id', $user->id)->count());
     }
 }
+

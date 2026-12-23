@@ -150,6 +150,7 @@ class JvzooIpnProcessor
             'subscription_price_paid' => $this->pricePaid($payload),
             'subscription_currency' => 'USD',
             'suspended_at' => null,
+            'suspended_reason' => null,
         ];
 
         if ($user) {
@@ -311,11 +312,11 @@ class JvzooIpnProcessor
                 'subscription_product_id' => (string) ($payload['cproditem'] ?? ''),
                 'subscription_price_paid' => $this->pricePaid($payload),
                 'jvzoo_bill_event_key' => $eventKey,
-                // U3: a successful BILL clears a suspension (e.g. a recovered
-                // INSF retry: the rebill finally went through). RFND/CGBK do
-                // not set a distinct reason column today, so BILL clearing
-                // suspended_at is the only recovery path.
-                'suspended_at' => null,
+                // U3: a successful BILL lifts an INSF suspension only (the
+                // recovered rebill). A refund/chargeback suspension stays
+                // until a new SALE.
+                'suspended_at' => $fresh->suspended_reason === 'INSF' ? null : $fresh->suspended_at,
+                'suspended_reason' => $fresh->suspended_reason === 'INSF' ? null : $fresh->suspended_reason,
             ]);
 
             return 'processed';
@@ -328,7 +329,7 @@ class JvzooIpnProcessor
             return $this->missingUser($payload, $eventKey, $type);
         }
 
-        return DB::transaction(function () use ($payload, $plan, $user) {
+        return DB::transaction(function () use ($payload, $plan, $user, $type) {
             $fresh = User::whereKey($user->id)->lockForUpdate()->first();
 
             if (! $fresh) {
@@ -341,7 +342,7 @@ class JvzooIpnProcessor
                 return 'ignored';
             }
 
-            $fresh->update(['suspended_at' => now()]);
+            $fresh->update(['suspended_at' => now(), 'suspended_reason' => $type]);
 
             return 'processed';
         });

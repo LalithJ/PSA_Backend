@@ -80,6 +80,7 @@ class JvzooIpnTest extends TestCase
             $t->integer('ai_gen_topup_credits')->default(0);
             $t->timestamp('subscription_expires_at')->nullable();
             $t->timestamp('suspended_at')->nullable();
+            $t->string('suspended_reason', 16)->nullable();
             $t->string('subscription_source', 32)->nullable();
             $t->string('subscription_product_id', 64)->nullable();
             $t->string('jvzoo_bill_event_key', 64)->nullable();
@@ -1105,7 +1106,7 @@ class JvzooIpnTest extends TestCase
         $this->postIpn($this->payload(['ctransreceipt' => 'RCPT-U3-1', 'ctranstime' => '1700000000']))->assertOk();
         $user = User::where('email', 'jane@example.com')->firstOrFail();
 
-        $user->update(['suspended_at' => now()]); // e.g. earlier INSF
+        $user->update(['suspended_at' => now(), 'suspended_reason' => 'INSF']); // earlier INSF
 
         $this->postIpn($this->payload([
             'ctransaction' => 'BILL', 'ctransreceipt' => 'RCPT-U3-1', 'ctranstime' => '1700600000',
@@ -1258,6 +1259,39 @@ PHP;
         return $out;
     }
 
+    // ---- suspension reason: BILL only lifts INSF -------------------------------
+
+    public function test_refund_suspension_survives_a_later_bill(): void
+    {
+        $this->postIpn($this->payload())->assertOk();
+        $this->postIpn($this->payload(['ctransaction' => 'RFND', 'ctranstime' => '1700500000']))->assertOk();
+
+        $user = User::where('email', 'jane@example.com')->firstOrFail();
+        $this->assertNotNull($user->suspended_at);
+        $this->assertSame('RFND', $user->suspended_reason);
+
+        $this->postIpn($this->payload(['ctransaction' => 'BILL', 'ctranstime' => '1700600000']))->assertOk();
+
+        $fresh = $user->fresh();
+        $this->assertNotNull($fresh->suspended_at, 'BILL must not lift a refund suspension');
+        $this->assertSame('RFND', $fresh->suspended_reason);
+    }
+
+    public function test_insf_suspension_is_lifted_by_a_later_bill(): void
+    {
+        $this->postIpn($this->payload())->assertOk();
+        $this->postIpn($this->payload(['ctransaction' => 'INSF', 'ctranstime' => '1700500000']))->assertOk();
+
+        $user = User::where('email', 'jane@example.com')->firstOrFail();
+        $this->assertSame('INSF', $user->suspended_reason);
+
+        $this->postIpn($this->payload(['ctransaction' => 'BILL', 'ctranstime' => '1700600000']))->assertOk();
+
+        $fresh = $user->fresh();
+        $this->assertNull($fresh->suspended_at, 'a recovered rebill lifts an INSF suspension');
+        $this->assertNull($fresh->suspended_reason);
+    }
+
     public function test_two_concurrent_bills_stack_the_renewal_period(): void
     {
         $this->postIpn($this->payload())->assertOk();
@@ -1283,4 +1317,5 @@ PHP;
         );
     }
 }
+
 

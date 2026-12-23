@@ -25,6 +25,7 @@ class User extends Authenticatable
         'subscription_plan_id',
         'subscription_expires_at',
         'suspended_at',
+        'suspended_reason',
         'subscription_source',
         'subscription_product_id',
         'subscription_price_paid',
