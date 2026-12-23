@@ -125,6 +125,24 @@ class StripeWebhookController extends Controller
                 // Stripe subscriptions are retired: no plan is applied; the event
                 // is dead-lettered + alerted and acknowledged (200).
                 $this->recordRetiredSubscription($event, $eventId, $session);
+            } else {
+                // Paid checkout.session with neither a package nor a plan:
+                // incomplete metadata - dead-letter + alert (ids only).
+                Log::warning('Stripe webhook: checkout session has no package_id/plan_id; nothing credited.', [
+                    'event_id' => $eventId,
+                    'session_id' => $session->id ?? null,
+                    'user_id' => $metadata['user_id'] ?? null,
+                ]);
+
+                $this->unfulfilled->record('stripe', $eventId, 'topup', [
+                    'event_type' => (string) $event->type,
+                    'reference' => (string) ($session->id ?? ''),
+                    'metadata' => [
+                        'session_id' => $session->id ?? null,
+                        'user_id' => $metadata['user_id'] ?? null,
+                    ],
+                    'reason' => 'missing_metadata',
+                ]);
             }
         } catch (\Throwable $e) {
             // Release the claim so Stripe's retry can fulfil the event. If the

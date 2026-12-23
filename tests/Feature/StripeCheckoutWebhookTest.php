@@ -801,6 +801,85 @@ class StripeCheckoutWebhookTest extends TestCase
         $this->assertStringNotContainsString('Cashier', $service);
     }
 
+    public function test_webhook_topup_incomplete_metadata_alerts_ops_with_ids_only(): void
+    {
+        config(['jvzoo.ops_email' => null]); // force the alert fallback (Log::error)
+        \Illuminate\Support\Facades\Log::spy();
+
+        $user = $this->makeUser();
+
+        $event = [
+            'id' => 'evt_test_missing_pkg_alert',
+            'object' => 'event',
+            'type' => 'checkout.session.completed',
+            'data' => [
+                'object' => [
+                    'id' => 'cs_test_missing_alert',
+                    'object' => 'checkout.session',
+                    'payment_status' => 'paid',
+                    'metadata' => [
+                        'user_id' => (string) $user->id,
+                        'package_id' => '999999',
+                    ],
+                ],
+            ],
+        ];
+
+        $signed = $this->signedPayload($event);
+        $this->postRaw('/api/stripe/webhook', $signed['payload'], $signed['header'])->assertOk();
+
+        $this->assertDatabaseHas('payment_unfulfilled_events', [
+            'provider' => 'stripe',
+            'event_id' => 'evt_test_missing_pkg_alert',
+            'event_kind' => 'topup',
+            'reason' => 'missing_package',
+        ]);
+
+        // The alert fired (OPS_ALERT_EMAIL is null here -> Log::error fallback).
+        \Illuminate\Support\Facades\Log::shouldHaveReceived('error')
+            ->withArgs(fn ($message) => str_contains((string) $message, 'Payment unfulfilled'))
+            ->once();
+
+        // The recorded metadata carries ids only (no card data).
+        $row = \Illuminate\Support\Facades\DB::table('payment_unfulfilled_events')
+            ->where('event_id', 'evt_test_missing_pkg_alert')->first();
+        $meta = json_decode((string) $row->metadata, true);
+        $keys = array_keys($meta);
+        sort($keys);
+        $this->assertSame(['package_id', 'session_id', 'user_id'], $keys);
+    }
+
+    public function test_webhook_paid_checkout_with_no_metadata_is_dead_lettered(): void
+    {
+        config(['jvzoo.ops_email' => null]);
+        \Illuminate\Support\Facades\Log::spy();
+
+        $event = [
+            'id' => 'evt_test_no_metadata',
+            'object' => 'event',
+            'type' => 'checkout.session.completed',
+            'data' => [
+                'object' => [
+                    'id' => 'cs_test_no_metadata',
+                    'object' => 'checkout.session',
+                    'payment_status' => 'paid',
+                    'metadata' => [],
+                ],
+            ],
+        ];
+
+        $signed = $this->signedPayload($event);
+        $this->postRaw('/api/stripe/webhook', $signed['payload'], $signed['header'])->assertOk();
+
+        $this->assertDatabaseHas('payment_unfulfilled_events', [
+            'provider' => 'stripe',
+            'event_id' => 'evt_test_no_metadata',
+            'event_kind' => 'topup',
+            'reason' => 'missing_metadata',
+        ]);
+        $this->assertDatabaseCount('credit_transactions', 0);
+    }
+
     public function test_webhook_invalid_signature_returns_400(): void
     {
         $user = $this->makeUser();

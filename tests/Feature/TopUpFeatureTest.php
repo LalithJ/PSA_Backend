@@ -159,6 +159,47 @@ class TopUpFeatureTest extends TestCase
         $this->assertSame(50, $user->fresh()->reveal_topup_credits);
     }
 
+    public function test_stripe_api_error_returns_clear_502_without_stack_or_secrets(): void
+    {
+        $user = $this->makeUser();
+        $package = $this->makePackage('reveal', 50, true, true);
+        $package->update(['stripe_price_id' => 'price_reveal_50']);
+
+        $this->app->instance(\Stripe\StripeClient::class, new class {
+            public object $checkout;
+
+            public function __construct()
+            {
+                $this->checkout = new class {
+                    public object $sessions;
+
+                    public function __construct()
+                    {
+                        $this->sessions = new class {
+                            public function create(array $params)
+                            {
+                                throw \Stripe\Exception\ApiConnectionException::factory('Stripe network down', 500, null, null, null, 'api_error');
+                            }
+                        };
+                    }
+                };
+            }
+        });
+
+        $response = $this->postJson('/api/topup/purchase', ['package_id' => $package->id], $this->authHeaders($user));
+
+        $response->assertStatus(502)
+            ->assertJsonPath('message', 'Payment provider error. Please try again later.');
+
+        $body = $response->getContent();
+        $this->assertStringNotContainsString('trace', $body);
+        $this->assertStringNotContainsString('ApiConnectionException', $body);
+        $this->assertStringNotContainsString('sk_', $body);
+
+        $this->assertSame(0, $user->fresh()->reveal_topup_credits);
+        $this->assertDatabaseCount('credit_transactions', 0);
+    }
+
     public function test_direct_add_flag_defaults_to_false(): void
     {
         $this->assertFalse((bool) config('topup.allow_direct_add', false));

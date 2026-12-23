@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Services\TopUpService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\Rule;
 use RuntimeException;
 
@@ -58,6 +59,17 @@ class TopupController extends Controller
             return response()->json([
                 'message' => 'This top-up package is not available.',
             ], 422);
+        } catch (\Stripe\Exception\ApiErrorException $e) {
+            // Stripe API/network failure: clear 502, no stack trace, no secrets.
+            Log::error('Stripe top-up checkout failed', [
+                'error' => get_class($e),
+                'http_status' => $e->getHttpStatus(),
+                'stripe_code' => $e->getStripeCode(),
+            ]);
+
+            return response()->json([
+                'message' => 'Payment provider error. Please try again later.',
+            ], 502);
         } catch (RuntimeException $e) {
             return response()->json([
                 'message' => $e->getMessage(),
