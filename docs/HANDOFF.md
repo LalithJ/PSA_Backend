@@ -4,7 +4,7 @@
 
 Repo: M:\\Projects\\Laravel\\PSA\\PSA\_Updated\_Version\\psb
 
-Branch: audit/credit-flow-verification (unpushed; latest commit 4a3e04d)
+Branch: audit/credit-flow-verification (unpushed; latest commit 7f8d068)
 
 
 
@@ -227,6 +227,26 @@ Task 2 (fixes), commits on this branch:
 &#x20;         synced to ON DELETE RESTRICT; MigrationsTest asserts dump + live FK.
 
 &#x20;      DEFERRED (Stripe subscription campaign): annual billing in applySubscription + guards.
+
+\[x] s. Known-people batches + stale fence: DONE.
+
+&#x20;      1. (b245f20) importer counts an existing linkedin\_url person as PRESENT (importPayload true)
+
+&#x20;         so a batch of only known people is succeeded (result\_count = records), never no\_results;
+
+&#x20;         no duplicate rows. Tests: importer batch (3 counted, 2 new rows) + runner e2e
+
+&#x20;         (2 existing people -> succeeded, 2 result\_count).
+
+&#x20;      2. (7f8d068) provider duration: dev DB max observed 450 s (7.5 min, n=46, avg 108 s);
+
+&#x20;         possible max = provider service JOB\_MAX\_WAIT\_SEC 1800 s (async deadline -> timed\_out).
+
+&#x20;         The 1800 s stale fence equalled that deadline and starts earlier -> COULD cut off a
+
+&#x20;         legitimate job. Default raised to 2400 s (1800 + 600 margin); config comment + doc
+
+&#x20;         updated; test asserts default > 1800.
 
 
 
