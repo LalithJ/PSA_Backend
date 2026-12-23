@@ -1,0 +1,227 @@
+"""Unit tests for python/email_scraper.py (no MySQL / no network).
+
+Run from the repo root:  python -m unittest discover -s python/tests -v
+"""
+
+import importlib.util
+import os
+import re
+import threading
+import unittest
+from unittest import mock
+
+import requests
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPT = os.path.join(ROOT, "email_scraper.py")
+
+
+def load_module():
+    spec = importlib.util.spec_from_file_location("email_scraper_under_test", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class FakeCursor:
+    def __init__(self, db):
+        self.db = db
+        self.rowcount = 0
+        self._rows = []
+
+    def execute(self, sql, params=None):
+        self.db.executed.append((sql, params))
+        self._rows, self.rowcount = self.db.handle(sql, params)
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+    def fetchall(self):
+        return list(self._rows)
+
+    def close(self):
+        pass
+
+
+class FakeDB:
+    """Minimal in-memory stand-in for email_scraper_jobs / leads / people."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.executed = []
+        self.jobs = {}
+        self.leads = {}
+        self.people = {}
+
+    def add_job(self, job_id, match_type="email", person_id="p-1", status="pending"):
+        self.jobs[job_id] = {
+            "id": job_id,
+            "job_uuid": f"uuid-{job_id}",
+            "match_type": match_type,
+            "search_params": '{"person_id": "%s"}' % person_id,
+            "status": status,
+            "progress": 0,
+            "error_message": None,
+            "started_at": None,
+            "completed_at": None,
+            "updated_at": None,
+        }
+        return self.jobs[job_id]
+
+    def handle(self, sql, params):
+        q = re.sub(r"\s+", " ", sql).strip().lower()
+        with self.lock:
+            if q.startswith("select * from email_scraper_jobs where status = 'pending'"):
+                rows = [j for j in self.jobs.values() if j["status"] == "pending"]
+                rows.sort(key=lambda j: j["id"])
+                return rows[:1], 0
+
+            if q.startswith("select id, job_uuid, match_type, search_params from email_scraper_jobs"):
+                rows = [j for j in self.jobs.values() if j["status"] == "pending"]
+                rows.sort(key=lambda j: j["id"])
+                limit = int(params[0]) if params else 10
+                return rows[:limit], 0
+
+            if q.startswith("select linkedin_url from leads"):
+                slug = params[0]
+                url = self.leads.get(slug)
+                return ([{"linkedin_url": url}] if url else []), 0
+
+            if q.startswith("update email_scraper_jobs set status = 'processing'"):
+                job_id = params[-1] if q.count("%s") == 1 else params[0]
+                job = self.jobs.get(job_id)
+                if not job:
+                    return [], 0
+                if "status = 'pending'" in q or "status = %s" in q:
+                    if job["status"] != "pending":
+                        return [], 0
+                job["status"] = "processing"
+                job["progress"] = 50
+                if "started_at = now()" in q:
+                    job["started_at"] = "NOW"
+                if "updated_at = now()" in q:
+                    job["updated_at"] = "NOW"
+                return [], 1
+
+            if q.startswith("update email_scraper_jobs set status = 'completed'"):
+                job = self.jobs[params[0]]
+                job["status"] = "completed"
+                job["progress"] = 100
+                if "completed_at = now()" in q:
+                    job["completed_at"] = "NOW"
+                if "error_message = null" in q:
+                    job["error_message"] = None
+                if "updated_at = now()" in q:
+                    job["updated_at"] = "NOW"
+                return [], 1
+
+            if q.startswith("update email_scraper_jobs set status = 'failed'"):
+                # params are either (error, id) or (id,)
+                if len(params) == 2:
+                    error, job_id = params
+                else:
+                    error, job_id = None, params[0]
+                job = self.jobs[job_id]
+                job["status"] = "failed"
+                job["progress"] = 100
+                if error is not None and "error_message = %s" in q:
+                    job["error_message"] = error
+                if "completed_at = now()" in q:
+                    job["completed_at"] = "NOW"
+                if "updated_at = now()" in q:
+                    job["updated_at"] = "NOW"
+                return [], 1
+
+            if q.startswith("update email_scraper_jobs set updated_at = now()"):
+                job_id = params[0]
+                job = self.jobs.get(job_id)
+                if job and job["status"] == "processing":
+                    job["updated_at"] = "NOW"
+                    return [], 1
+                return [], 0
+
+            if q.startswith("update people set"):
+                col = "email" if "set email" in q else "phone"
+                value, person_id = params
+                self.people.setdefault(person_id, {})[col] = value
+                return [], 1
+
+        raise AssertionError(f"unexpected SQL: {sql}")
+
+    def connection(self):
+        db = self
+
+        class FakeConnection:
+            def cursor(self, dictionary=True):
+                return FakeCursor(db)
+
+            def commit(self):
+                pass
+
+            def close(self):
+                pass
+
+        return FakeConnection()
+
+
+def provider_response(status_code=200, payload=None, text=""):
+    response = mock.Mock()
+    response.status_code = status_code
+    response.text = text
+    if payload is not None:
+        response.json.return_value = payload
+    return response
+
+
+class EmailScraperTest(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_module()
+        self.db = FakeDB()
+
+    def run_worker(self, db=None, post=None):
+        db = db or self.db
+        with mock.patch.object(self.mod, "get_db_connection", return_value=db.connection()), \
+                mock.patch.object(self.mod.requests, "post", post or mock.Mock(side_effect=AssertionError("no provider call expected"))):
+            self.mod.process_pending_jobs()
+
+    # --- item j.1: timeout + error_message ---------------------------------
+
+    def test_no_hardcoded_secrets(self):
+        with open(SCRIPT, "r", encoding="utf-8") as fh:
+            source = fh.read()
+        self.assertNotRegex(source, r"pk_[A-Za-z0-9]")
+        self.assertNotRegex(source, r"eyJ[A-Za-z0-9]")
+        self.assertNotIn("Pr0x!m@Bet@", source)
+
+    def test_provider_timeout_marks_job_failed_with_error_message(self):
+        self.db.add_job(1)
+        self.db.leads["p-1"] = "https://www.linkedin.com/in/someone"
+
+        calls = []
+
+        def post(*args, **kwargs):
+            calls.append(kwargs)
+            raise requests.Timeout("read timed out")
+
+        self.run_worker(post=post)
+
+        self.assertEqual(1, len(calls))
+        self.assertEqual((10, 120), calls[0].get("timeout"))
+        job = self.db.jobs[1]
+        self.assertEqual("failed", job["status"])
+        self.assertIn("timeout", job["error_message"])
+        self.assertEqual(100, job["progress"])
+
+    def test_provider_429_marks_job_failed_with_error_message(self):
+        self.db.add_job(2)
+        self.db.leads["p-1"] = "https://www.linkedin.com/in/someone"
+
+        self.run_worker(post=lambda *a, **k: provider_response(429, text="slow down"))
+
+        job = self.db.jobs[2]
+        self.assertEqual("failed", job["status"])
+        self.assertIn("429", job["error_message"])
+
+
+if __name__ == "__main__":
+    unittest.main()

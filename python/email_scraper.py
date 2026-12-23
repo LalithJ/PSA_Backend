@@ -1,0 +1,210 @@
+"""Email/phone enrichment worker for `email_scraper_jobs`.
+
+The worker polls the job table directly and fills `people.email` /
+`people.phone`. Credits are NOT handled here: the Laravel reconciler
+(`email-scraper:reconcile`) captures or releases the reveal hold based on the
+job status this worker writes.
+
+Secrets are read from the environment. Never hardcode credentials here.
+"""
+
+import json
+import os
+import random
+import time
+from datetime import datetime
+
+import mysql.connector
+import requests
+
+PROSPEO_API_KEY = os.environ.get("PROSPEO_API_KEY", "")
+ANY_SITE_ACCESS_TOKEN = os.environ.get("ANY_SITE_ACCESS_TOKEN", "")
+
+# requests timeout = (connect, read) in seconds. Without a read timeout a
+# hanging provider blocks the single worker forever.
+PROVIDER_CONNECT_TIMEOUT_SECONDS = int(os.environ.get("PROVIDER_CONNECT_TIMEOUT_SECONDS", "10"))
+PROVIDER_READ_TIMEOUT_SECONDS = int(os.environ.get("PROVIDER_READ_TIMEOUT_SECONDS", "120"))
+PROVIDER_TIMEOUT = (PROVIDER_CONNECT_TIMEOUT_SECONDS, PROVIDER_READ_TIMEOUT_SECONDS)
+
+DB_CONFIG = {
+    "host": os.environ.get("DB_HOST", "127.0.0.1"),
+    "user": os.environ.get("DB_USER", ""),
+    "password": os.environ.get("DB_PASSWORD", ""),
+    "database": os.environ.get("DB_NAME", "psa_backend"),
+    "port": int(os.environ.get("DB_PORT", "3306")),
+}
+
+
+class ProviderError(Exception):
+    """A provider call failed in a way that should fail the job."""
+
+
+def get_db_connection():
+    """Safely opens a connection to the database layer."""
+    return mysql.connector.connect(**DB_CONFIG)
+
+
+def call_prospeo_api(linkedin_url, match_type):
+    print(f"DEBUG: Calling Prospeo API for URL: {linkedin_url} and type: {match_type}")
+    url = "https://api.prospeo.io/enrich-person"
+    headers = {"X-KEY": PROSPEO_API_KEY, "Content-Type": "application/json"}
+    payload = {
+        "data": {"linkedin_url": linkedin_url},
+        "enrich_mobile": (match_type == "phone"),
+    }
+
+    try:
+        response = requests.post(url, json=payload, headers=headers, timeout=PROVIDER_TIMEOUT)
+    except requests.Timeout as e:
+        raise ProviderError(f"Prospeo timeout after {PROVIDER_READ_TIMEOUT_SECONDS}s: {e}")
+    except requests.RequestException as e:
+        raise ProviderError(f"Prospeo request failed: {e}")
+
+    try:
+        data = response.json()
+    except ValueError as e:
+        raise ProviderError(f"Prospeo returned non-JSON (HTTP {response.status_code}): {e}")
+
+    if data.get("error") is False:
+        person = data.get("person", {})
+        target_obj = person.get("email") if match_type == "email" else person.get("mobile")
+        if target_obj and target_obj.get("revealed") is True:
+            contact_value = target_obj.get("email") if match_type == "email" else target_obj.get("mobile")
+            return [contact_value]
+        status = target_obj.get("status", "NOT_AVAILABLE") if target_obj else "NOT_AVAILABLE"
+        print(f"DEBUG: Profile exists, but {match_type} is {status} for {linkedin_url}")
+        return None
+
+    error_code = data.get("error_code")
+    print(f"API Error Detected: {error_code or 'Unknown Error'}")
+    if error_code == "NO_MATCH":
+        return None
+    if error_code == "INSUFFICIENT_CREDITS":
+        raise ProviderError("Prospeo: INSUFFICIENT_CREDITS")
+    if error_code == "RATE_LIMITED":
+        raise ProviderError("Prospeo: RATE_LIMITED")
+    raise ProviderError(f"Prospeo error: {error_code or 'unknown'}")
+
+
+def fetch_emails_from_anysite(linkedin_url):
+    print(f"DEBUG: Calling Anysite API for URL: {linkedin_url}")
+    url = "https://api.anysite.io/api/linkedin/user/email"
+    headers = {
+        "access-token": ANY_SITE_ACCESS_TOKEN,
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "profile": linkedin_url,
+        "timeout": 300,
+    }
+
+    try:
+        response = requests.post(url, json=payload, headers=headers, timeout=PROVIDER_TIMEOUT)
+    except requests.Timeout as e:
+        raise ProviderError(f"Anysite timeout after {PROVIDER_READ_TIMEOUT_SECONDS}s: {e}")
+    except requests.RequestException as e:
+        raise ProviderError(f"Anysite request failed: {e}")
+
+    if response.status_code == 429:
+        raise ProviderError("Anysite rate limited (HTTP 429)")
+
+    if response.status_code != 200:
+        raise ProviderError(f"Anysite HTTP {response.status_code}: {response.text[:200]}")
+
+    try:
+        data = response.json()
+    except ValueError as e:
+        raise ProviderError(f"Anysite returned non-JSON: {e}")
+
+    if isinstance(data, list) and len(data) > 0:
+        emails = [item.get("email") for item in data if item.get("email")]
+        if emails:
+            return emails
+
+    print(f"DEBUG: Profile exists but Anysite has no data for: {linkedin_url}")
+    return None
+
+
+def process_pending_jobs():
+    """Polls database and processes using LinkedIn URL for high accuracy."""
+    try:
+        connection = get_db_connection()
+        cursor = connection.cursor(dictionary=True)
+
+        cursor.execute("SELECT * FROM email_scraper_jobs WHERE status = 'pending' ORDER BY id ASC LIMIT 1")
+        job = cursor.fetchone()
+
+        if not job:
+            cursor.close()
+            connection.close()
+            return
+
+        job_id, job_uuid, match_type = job["id"], job["job_uuid"], job["match_type"]
+
+        search_params = json.loads(job["search_params"]) if isinstance(job["search_params"], str) else job["search_params"]
+        person_id = search_params.get("person_id")
+
+        # 1. Fetch the LinkedIn URL directly from the leads table using the slug
+        cursor.execute("SELECT linkedin_url FROM leads WHERE linkedin_slug = %s", (person_id,))
+        lead_row = cursor.fetchone()
+
+        # 2. Extract the URL (The Gold Standard)
+        linkedin_url = lead_row["linkedin_url"] if lead_row else None
+
+        print(f"[{datetime.now()}] Processing {person_id} with URL: {linkedin_url}")
+
+        if not linkedin_url:
+            print(f"Skipping {person_id}: No LinkedIn URL found.")
+            cursor.execute(
+                "UPDATE email_scraper_jobs SET status = 'failed', progress = 100, error_message = %s WHERE id = %s",
+                ("No LinkedIn URL found for person", job_id),
+            )
+            connection.commit()
+            cursor.close()
+            connection.close()
+            return
+
+        # 3. Process Job
+        cursor.execute("UPDATE email_scraper_jobs SET status = 'processing', progress = 50 WHERE id = %s", (job_id,))
+        connection.commit()
+
+        # 4. Call the provider (Prospeo is disabled; Anysite only).
+        provider_error = None
+        try:
+            discovered_value = fetch_emails_from_anysite(linkedin_url)
+        except ProviderError as e:
+            discovered_value = None
+            provider_error = str(e)
+
+        # 5. Inject Findings & 6. Finalize with correct status
+        if provider_error:
+            print(f"Provider failure for job {job_id}: {provider_error}")
+            cursor.execute(
+                "UPDATE email_scraper_jobs SET status = 'failed', progress = 100, error_message = %s WHERE id = %s",
+                (provider_error[:1000], job_id),
+            )
+        elif discovered_value:
+            column_name = "email" if match_type == "email" else "phone"
+            db_value = json.dumps(discovered_value)
+            cursor.execute(f"UPDATE people SET {column_name} = %s WHERE id = %s", (db_value, person_id))
+            cursor.execute("UPDATE email_scraper_jobs SET status = 'completed', progress = 100 WHERE id = %s", (job_id,))
+            print(f"Success: Discovered {db_value}")
+        else:
+            cursor.execute(
+                "UPDATE email_scraper_jobs SET status = 'failed', progress = 100, error_message = %s WHERE id = %s",
+                ("No email found for person", job_id),
+            )
+            print("Failed to find data. Status set to failed.")
+
+        connection.commit()
+        cursor.close()
+        connection.close()
+
+    except Exception as e:
+        print(f"Error: {e}")
+
+
+if __name__ == "__main__":
+    while True:
+        process_pending_jobs()
+        time.sleep(3)

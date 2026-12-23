@@ -38,3 +38,7 @@ Thumbs.db
 /database/schema/mysql-schema.old.sql
 /tests/_dbdiag.php
 
+
+# python bytecode
+__pycache__/
+*.pyc
