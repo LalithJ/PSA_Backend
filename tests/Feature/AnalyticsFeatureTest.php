@@ -107,7 +107,7 @@ class AnalyticsFeatureTest extends TestCase
             SearchHistory::create([
                 'user_id' => $user->id,
                 'query' => 'x',
-                'filters' => ['position' => $empty],
+                'filters' => ['title' => $empty],
                 'results_count' => 1,
             ]);
         }
@@ -115,7 +115,7 @@ class AnalyticsFeatureTest extends TestCase
         SearchHistory::create([
             'user_id' => $user->id,
             'query' => 'x',
-            'filters' => ['position' => 'CEO'],
+            'filters' => ['title' => 'CEO'],
             'results_count' => 1,
         ]);
 
@@ -141,7 +141,7 @@ class AnalyticsFeatureTest extends TestCase
             SearchHistory::create([
                 'user_id' => $user->id,
                 'query' => 'x',
-                'filters' => ['position' => $position],
+                'filters' => ['title' => $position],
                 'results_count' => 1,
             ]);
         }

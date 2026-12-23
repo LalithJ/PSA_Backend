@@ -626,4 +626,50 @@ class SearchLimitFeatureTest extends TestCase
                 ->assertJsonPath('type', 'invalid_search');
         }
     }
+
+    /**
+     * Item t.5: analytics reads the key search_history actually stores. The
+     * search below writes search_history via PeopleController itself.
+     */
+    public function test_analytics_reads_the_title_written_by_people_controller(): void
+    {
+        if (! \Illuminate\Support\Facades\Schema::hasTable('export_requests')) {
+            \Illuminate\Support\Facades\Schema::create('export_requests', function ($t) {
+                $t->char('id', 36)->primary();
+                $t->unsignedBigInteger('user_id');
+                $t->char('search_id', 36)->nullable();
+                $t->string('format')->default('csv');
+                $t->string('status')->default('completed');
+                $t->string('download_url')->nullable();
+                $t->string('file_path')->nullable();
+                $t->timestamp('completed_at')->nullable();
+                $t->timestamps();
+            });
+        }
+
+        $user = $this->userOn('starter');
+        $this->seedPeople(1);
+
+        // PeopleController::search writes filters = {name, company, title, ...}.
+        $this->search($user, ['company' => '', 'title' => 'Marketing', 'allowAdvanceSearch' => false])
+            ->assertOk()
+            ->assertJsonPath('type', 'local_search');
+
+        $this->assertDatabaseHas('search_history', ['user_id' => $user->id]);
+
+        $response = $this->getJson('/api/analytics?range=7d', $this->authHeaders($user))
+            ->assertOk()
+            ->assertJsonCount(7, 'searchesByDay')
+            ->assertJsonPath('topSearchedPositions.0.position', 'Marketing')
+            ->assertJsonPath('topSearchedPositions.0.count', 1);
+
+        // Day buckets are ascending and today's bucket carries the search.
+        $days = $response->json('searchesByDay');
+        $dates = array_column($days, 'date');
+        $sorted = $dates;
+        sort($sorted);
+        $this->assertSame($sorted, $dates, 'searchesByDay must stay ordered by date');
+        $this->assertSame(now()->format('Y-m-d'), end($dates));
+        $this->assertSame(1, (int) end($days)['count']);
+    }
 }

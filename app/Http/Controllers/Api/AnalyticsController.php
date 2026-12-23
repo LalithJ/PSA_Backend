@@ -23,7 +23,7 @@ class AnalyticsController extends Controller
             '1y' => 365,
             default => 30,
         };
-        $startDate = now()->subDays($days);
+        $startDate = now()->subDays($days - 1)->startOfDay();
 
         // Total searches
         $totalSearches = SearchHistory::where('user_id', $userId)->count();
@@ -43,10 +43,11 @@ class AnalyticsController extends Controller
             // 4-char string 'null', so exclude both '' and 'null' in SQL BEFORE
             // grouping/limiting (filtering after LIMIT 7 let empty buckets crowd
             // out real positions and leaked the literal 'null') (N3).
-            ->whereRaw("JSON_UNQUOTE(JSON_EXTRACT(filters, '$.position')) NOT IN ('', 'null')")
-            ->selectRaw("JSON_UNQUOTE(JSON_EXTRACT(filters, '$.position')) as position, COUNT(*) as count")
+            ->whereRaw("JSON_UNQUOTE(JSON_EXTRACT(filters, '$.title')) NOT IN ('', 'null')")
+            ->selectRaw("JSON_UNQUOTE(JSON_EXTRACT(filters, '$.title')) as position, COUNT(*) as count")
             ->groupBy('position')
             ->orderByDesc('count')
+            ->orderBy('position')
             ->limit(7)
             ->get()
             ->filter(fn ($row) => $row->position !== null && $row->position !== '')
