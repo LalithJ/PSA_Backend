@@ -38,7 +38,7 @@ class RevealHoldTest extends TestCase
 
         foreach ([
             'credit_holds', 'email_scraper_jobs', 'revealed_contacts', 'my_contacts',
-            'credit_transactions', 'personal_access_tokens', 'people', 'users',
+            'credit_transactions', 'personal_access_tokens', 'people', 'users', 'leads',
         ] as $t) {
             Schema::dropIfExists($t);
         }
@@ -139,6 +139,12 @@ class RevealHoldTest extends TestCase
             $t->timestamp('expires_at')->nullable();
             $t->timestamps();
         });
+
+        Schema::create('leads', function ($t) {
+            $t->id();
+            $t->string('linkedin_slug')->nullable();
+            $t->string('linkedin_url')->nullable();
+        });
     }
 
     private function makeUser(int $monthly = 5, int $topup = 0): User
@@ -179,6 +185,55 @@ class RevealHoldTest extends TestCase
     private function reconcile(): void
     {
         $this->artisan('email-scraper:reconcile')->assertExitCode(0);
+    }
+
+    /** Start the real Python worker against the test DB (fake provider, sleeping). */
+    private function spawnWorkerChild(float $delay, float $heartbeat)
+    {
+        $log = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'psb_worker_calls_' . getmypid() . '.log';
+        @unlink($log);
+
+        $env = array_merge(getenv(), [
+            'DB_HOST' => '127.0.0.1',
+            'DB_PORT' => '3306',
+            'DB_USER' => 'lalith',
+            'DB_PASSWORD' => '12345',
+            'DB_NAME' => 'people_search_gui_test',
+            'PYTHONUNBUFFERED' => '1',
+        ]);
+
+        $cmd = [
+            'python',
+            base_path('python/tests/worker_child.py'),
+            'e2e',
+            (string) $delay,
+            $log,
+            (string) $heartbeat,
+        ];
+
+        $proc = proc_open($cmd, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, base_path(), $env);
+
+        return ['proc' => $proc, 'pipes' => $pipes, 'log' => $log];
+    }
+
+    private function waitForChild(array $child, int $seconds = 20): void
+    {
+        $deadline = microtime(true) + $seconds;
+        while (microtime(true) < $deadline) {
+            $status = proc_get_status($child['proc']);
+            if (! $status['running']) {
+                break;
+            }
+            usleep(100_000);
+        }
+
+        $out = stream_get_contents($child['pipes'][1]);
+        $err = stream_get_contents($child['pipes'][2]);
+        fclose($child['pipes'][1]);
+        fclose($child['pipes'][2]);
+        proc_close($child['proc']);
+
+        $this->assertStringNotContainsString('Traceback', (string) $err, 'worker crashed: ' . $err . ' / ' . $out);
     }
 
     public function test_discovery_holds_one_credit_and_creates_the_job(): void
@@ -683,5 +738,64 @@ class RevealHoldTest extends TestCase
 
         // The scan is best-effort: a broken cache must not fail the command.
         $this->artisan('email-scraper:reconcile')->assertExitCode(0);
+    }
+
+    public function test_end_to_end_late_completion_after_lease_timeout_keeps_the_refund_and_logs(): void
+    {
+        Log::spy();
+
+        $user = $this->makeUser(1);
+        $person = $this->makePerson();
+
+        $this->reveal($user, $person)->assertStatus(202);
+
+        $job = EmailScraperJob::firstOrFail();
+        $hold = CreditHold::firstOrFail();
+
+        DB::table('leads')->insert([
+            'linkedin_slug' => $person->id,
+            'linkedin_url' => 'https://www.linkedin.com/in/late-completion',
+        ]);
+
+        // Real worker: claims the job, then spends 3 s in the provider call.
+        $child = $this->spawnWorkerChild(3.0, 3600.0);
+
+        $deadline = microtime(true) + 10;
+        while (microtime(true) < $deadline) {
+            if (EmailScraperJob::find($job->id)->status === 'processing') {
+                break;
+            }
+            usleep(100_000);
+        }
+        $this->assertSame('processing', EmailScraperJob::find($job->id)->status, 'worker did not claim the job');
+
+        // Simulate a worker that stopped heartbeating 11 minutes ago.
+        DB::table('email_scraper_jobs')->where('id', $job->id)->update([
+            'started_at' => now()->subMinutes(11),
+            'updated_at' => now()->subMinutes(11),
+        ]);
+
+        $this->reconcile(); // running lease expired -> job failed + hold released
+
+        $this->assertSame('failed', EmailScraperJob::find($job->id)->status);
+        $this->assertSame('released', $hold->fresh()->status);
+        $this->assertSame(1, (int) $user->fresh()->reveal_monthly_credits, 'refunded on timeout');
+
+        // The in-flight worker finishes late.
+        $this->waitForChild($child, 20);
+
+        $job->refresh();
+        $this->assertSame('completed', $job->status, 'late worker wrote completed');
+        $this->assertNotNull($job->completed_at, 'worker must stamp completed_at');
+        $this->assertSame(1, (int) $user->fresh()->reveal_monthly_credits, 'refund stands');
+        $this->assertSame(0, RevealedContact::count(), 'value never revealed free');
+
+        // The next reconcile surfaces the late completion exactly once.
+        $this->reconcile();
+        $this->reconcile();
+
+        Log::shouldHaveReceived('warning')
+            ->withArgs(fn ($message) => $message === 'reveal job completed after hold release')
+            ->once();
     }
 }
