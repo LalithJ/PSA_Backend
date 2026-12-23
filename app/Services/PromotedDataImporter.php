@@ -63,7 +63,15 @@ class PromotedDataImporter
             return false;
         }
 
-        $this->upsertPerson($people);
+        // Required NOT NULL columns: a record without a first + last name
+        // cannot be stored, so it is skipped instead of aborting the batch.
+        if (trim((string) ($people['first_name'] ?? '')) === '' || trim((string) ($people['last_name'] ?? '')) === '') {
+            return false;
+        }
+
+        if (! $this->upsertPerson($people)) {
+            return false;
+        }
 
         foreach (static::TABLE_MODELS as $key => $model) {
             $rows = $payload[$key] ?? [];
@@ -82,31 +90,72 @@ class PromotedDataImporter
 
     /**
      * Import a full /results array (list of records, each with promoted_data).
+     *
+     * Each record runs in its own savepoint so one bad record (duplicate
+     * linkedin_url, constraint error, ...) cannot abort the rest of the batch.
+     *
      * @return int  number of people successfully imported
      */
     public function importResults(array $records): int
     {
         $count = 0;
-        DB::transaction(function () use ($records, &$count) {
-            foreach ($records as $record) {
-                $payload = $record['promoted_data'] ?? null;
-                if (is_array($payload) && $this->importPayload($payload)) {
+
+        foreach ($records as $record) {
+            $payload = $record['promoted_data'] ?? null;
+            if (! is_array($payload)) {
+                continue;
+            }
+
+            try {
+                // Nested transaction -> SAVEPOINT: per-record isolation.
+                if (DB::transaction(fn () => $this->importPayload($payload))) {
                     $count++;
                 }
+            } catch (\Throwable $e) {
+                // One bad record must not wedge the job or lose the good ones.
+                report($e);
             }
-        });
+        }
+
         return $count;
     }
 
-    private function upsertPerson(array $row): void
+    private function upsertPerson(array $row): bool
     {
         $id = $row['id'] ?? (string) \Illuminate\Support\Str::uuid();
         $data = $this->onlyExistingColumns(Person::class, $row);
+
+        // Resolve an existing person by linkedin_url (UNIQUE) before inserting:
+        // a different id for the same profile would violate the index, so the
+        // record is skipped (no duplicate, no clobbering of the existing row).
+        $linkedin = isset($data['linkedin_url']) ? trim((string) $data['linkedin_url']) : '';
+        if ($linkedin !== '') {
+            $existingByUrl = Person::query()->where('linkedin_url', $linkedin)->first();
+            if ($existingByUrl && (string) $existingByUrl->id !== (string) $id) {
+                return false;
+            }
+        }
+
+        $existing = Person::query()->find($id);
+
+        if ($existing) {
+            // Never overwrite a known contact value with null/empty.
+            foreach (['email', 'phone'] as $key) {
+                if (array_key_exists($key, $data)
+                    && ($data[$key] === null || $data[$key] === '')
+                    && $existing->{$key} !== null && $existing->{$key} !== '') {
+                    unset($data[$key]);
+                }
+            }
+        }
+
         // id is the PK / natural key; fill/update against it.
         Person::query()->updateOrCreate(
             ['id' => $id],
             $data
         );
+
+        return true;
     }
 
     private function upsertChild(string $model, array $row): void

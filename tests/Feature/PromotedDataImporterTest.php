@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Models\Person;
 use App\Services\PromotedDataImporter;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Schema;
@@ -120,5 +121,57 @@ class PromotedDataImporterTest extends TestCase
 
         // Real date-cast columns are still normalised.
         $this->assertDatabaseHas('experience', ['id' => 'exp-1', 'start_date' => '2020-01-01']);
+    }
+
+    public function test_batch_with_a_duplicate_linkedin_record_imports_the_two_good_ones(): void
+    {
+        Person::create([
+            'id' => 'existing-1', 'first_name' => 'Old', 'last_name' => 'Person',
+            'linkedin_url' => 'https://linkedin.com/in/dup',
+        ]);
+
+        $importer = new PromotedDataImporter();
+        $imported = $importer->importResults([
+            ['promoted_data' => ['people' => ['id' => 'new-dup', 'first_name' => 'Dup', 'last_name' => 'Person', 'linkedin_url' => 'https://linkedin.com/in/dup']]],
+            ['promoted_data' => ['people' => ['id' => 'p-a', 'first_name' => 'Alice', 'last_name' => 'A']]],
+            ['promoted_data' => ['people' => ['id' => 'p-b', 'first_name' => 'Bob', 'last_name' => 'B']]],
+        ]);
+
+        $this->assertSame(2, $imported, 'the duplicate-linkedin record is skipped, the two good ones imported');
+        $this->assertDatabaseHas('people', ['id' => 'p-a']);
+        $this->assertDatabaseHas('people', ['id' => 'p-b']);
+        $this->assertDatabaseMissing('people', ['id' => 'new-dup']);
+        $this->assertSame(3, Person::count());
+        $this->assertSame('Old', Person::find('existing-1')->first_name, 'existing row is not clobbered');
+    }
+
+    public function test_records_missing_required_name_fields_are_skipped(): void
+    {
+        $importer = new PromotedDataImporter();
+        $imported = $importer->importResults([
+            ['promoted_data' => ['people' => ['id' => 'p-no-first', 'last_name' => 'Only']]],
+            ['promoted_data' => ['people' => ['id' => 'p-ok', 'first_name' => 'Ok', 'last_name' => 'Person']]],
+        ]);
+
+        $this->assertSame(1, $imported);
+        $this->assertDatabaseMissing('people', ['id' => 'p-no-first']);
+        $this->assertDatabaseHas('people', ['id' => 'p-ok']);
+    }
+
+    public function test_non_null_email_and_phone_are_not_overwritten_with_null(): void
+    {
+        Person::create([
+            'id' => 'p-1', 'first_name' => 'Jane', 'last_name' => 'Doe',
+            'email' => 'jane@example.com', 'phone' => '+123',
+        ]);
+
+        $ok = (new PromotedDataImporter())->importPayload([
+            'people' => ['id' => 'p-1', 'first_name' => 'Jane', 'last_name' => 'Doe', 'email' => null, 'phone' => ''],
+        ]);
+
+        $this->assertTrue($ok);
+        $person = Person::find('p-1');
+        $this->assertSame('jane@example.com', $person->email);
+        $this->assertSame('+123', $person->phone);
     }
 }
