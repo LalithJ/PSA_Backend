@@ -12,6 +12,7 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Laravel\Cashier\Cashier;
 use Stripe\Exception\SignatureVerificationException;
 use Stripe\Webhook;
 
@@ -48,6 +49,7 @@ class StripeWebhookController extends Controller
         private TopUpService $topUps,
         private SubscriptionService $subscriptions,
         private UnfulfilledPayments $unfulfilled,
+        private ?object $stripe = null,
     ) {
     }
 
@@ -181,6 +183,50 @@ class StripeWebhookController extends Controller
             return;
         }
 
+        // Payment verification: the session must have paid exactly this
+        // package's Stripe price and its catalog amount. A mismatch is never
+        // credited; it is logged, alerted and dead-lettered for manual review.
+        $expectedPriceId = trim((string) ($package->stripe_price_id ?? ''));
+        $paidPriceId = $this->paidPriceId($session);
+        $expectedCents = (int) round(((float) $package->price) * 100);
+        $paidCents = isset($session->amount_total) ? (int) $session->amount_total : null;
+
+        $priceMismatch = $expectedPriceId === '' || $paidPriceId === null || $paidPriceId !== $expectedPriceId;
+        $amountMismatch = $paidCents === null || $paidCents !== $expectedCents;
+
+        if ($priceMismatch || $amountMismatch) {
+            $reason = $priceMismatch ? 'price_mismatch' : 'amount_mismatch';
+
+            Log::warning('Stripe webhook: top-up payment does not match the package; nothing credited.', [
+                'reason' => $reason,
+                'event_id' => $eventId,
+                'session_id' => $session->id ?? null,
+                'package_id' => $package->id,
+                'user_id' => $userId,
+                'expected_price_id' => $expectedPriceId ?: null,
+                'paid_price_id' => $paidPriceId,
+                'expected_amount_cents' => $expectedCents,
+                'paid_amount_total' => $paidCents,
+            ]);
+
+            $this->unfulfilled->record('stripe', $eventId, 'topup', [
+                'event_type' => $eventType,
+                'reference' => (string) ($session->id ?? ''),
+                'metadata' => [
+                    'package_id' => $package->id,
+                    'user_id' => $userId,
+                    'session_id' => $session->id ?? null,
+                    'expected_price_id' => $expectedPriceId ?: null,
+                    'paid_price_id' => $paidPriceId,
+                    'expected_amount_cents' => $expectedCents,
+                    'paid_amount_total' => $paidCents,
+                ],
+                'reason' => $reason,
+            ]);
+
+            return;
+        }
+
         // applyTopUp() is idempotent on a non-empty reference (the session id):
         // a second delivery for the same session (different event id) is a no-op.
         $credited = $this->topUps->applyTopUp($userId, $package, ($session->id ?? null) ?: null);
@@ -190,6 +236,45 @@ class StripeWebhookController extends Controller
                 'session_id' => $session->id ?? null,
                 'event_id' => $eventId,
             ]);
+        }
+    }
+
+    /**
+     * The Stripe price id the customer actually paid, or null when unknown.
+     *
+     * The event payload does not expand `line_items`, so fall back to the
+     * Stripe API (allLineItems) when the session object has none.
+     */
+    private function paidPriceId($session): ?string
+    {
+        $items = $session->line_items->data ?? null;
+        if (is_array($items) && $items !== []) {
+            $first = $items[0];
+            $price = is_array($first) ? ($first['price'] ?? null) : ($first->price ?? null);
+            $id = is_array($price) ? ($price['id'] ?? null) : ($price->id ?? null);
+            if ($id) {
+                return (string) $id;
+            }
+        }
+
+        $sessionId = $session->id ?? null;
+        if (! $sessionId) {
+            return null;
+        }
+
+        try {
+            $client = $this->stripe ??= Cashier::stripe();
+            $list = $client->checkout->sessions->allLineItems($sessionId, ['limit' => 1]);
+            $data = $list->data ?? [];
+            $first = $data[0] ?? null;
+            $price = is_array($first) ? ($first['price'] ?? null) : ($first->price ?? null);
+            $id = is_array($price) ? ($price['id'] ?? null) : ($price->id ?? null);
+
+            return $id ? (string) $id : null;
+        } catch (\Throwable $e) {
+            report($e);
+
+            return null;
         }
     }
 

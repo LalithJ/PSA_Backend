@@ -414,6 +414,8 @@ class StripeCheckoutWebhookTest extends TestCase
                     'id' => 'cs_test_123',
                     'object' => 'checkout.session',
                     'payment_status' => 'paid',
+                    'amount_total' => 900,
+                    'line_items' => ['data' => [['price' => ['id' => 'price_reveal_100']]]],
                     'metadata' => [
                         'user_id' => (string) $user->id,
                         'package_id' => (string) $package->id,
@@ -579,6 +581,8 @@ class StripeCheckoutWebhookTest extends TestCase
                     'id' => 'cs_test_ref_123',
                     'object' => 'checkout.session',
                     'payment_status' => 'paid',
+                    'amount_total' => 900,
+                    'line_items' => ['data' => [['price' => ['id' => 'price_reveal_100']]]],
                     'metadata' => [
                         'user_id' => (string) $user->id,
                         'package_id' => (string) $package->id,
@@ -896,6 +900,8 @@ class StripeCheckoutWebhookTest extends TestCase
                     'id' => 'cs_test_123',
                     'object' => 'checkout.session',
                     'payment_status' => 'paid',
+                    'amount_total' => (int) round(((float) $package->price) * 100),
+                    'line_items' => ['data' => [['price' => ['id' => (string) $package->stripe_price_id]]]],
                     'metadata' => [
                         'user_id' => (string) $user->id,
                         'package_id' => (string) $package->id,
@@ -1003,5 +1009,114 @@ class StripeCheckoutWebhookTest extends TestCase
         $user->refresh();
         $this->assertSame(100, $user->reveal_topup_credits);
         $this->assertDatabaseCount('stripe_processed_events', 1);
+    }
+
+    // ---- Payment verification (item o) -------------------------------------
+
+    private function topUpEventWith(User $user, TopupPackage $package, string $eventId, ?string $priceId, ?int $amountCents): array
+    {
+        $session = [
+            'id' => 'cs_test_verify',
+            'object' => 'checkout.session',
+            'payment_status' => 'paid',
+            'metadata' => [
+                'user_id' => (string) $user->id,
+                'package_id' => (string) $package->id,
+            ],
+        ];
+
+        if ($priceId !== null) {
+            $session['line_items'] = ['data' => [['price' => ['id' => $priceId]]]];
+        }
+        if ($amountCents !== null) {
+            $session['amount_total'] = $amountCents;
+        }
+
+        return [
+            'id' => $eventId,
+            'object' => 'event',
+            'type' => 'checkout.session.completed',
+            'data' => ['object' => $session],
+        ];
+    }
+
+    public function test_webhook_topup_with_mismatched_price_id_is_not_credited_and_dead_lettered(): void
+    {
+        $user = $this->makeUser();
+        $package = $this->makeTopupPackage(); // price_reveal_100, $9.00
+
+        $event = $this->topUpEventWith($user, $package, 'evt_mismatch_price', 'price_someone_else', 900);
+        $signed = $this->signedPayload($event);
+
+        $this->postRaw('/api/stripe/webhook', $signed['payload'], $signed['header'])->assertOk();
+
+        $this->assertSame(0, $user->fresh()->reveal_topup_credits, 'mismatched price must not credit');
+        $this->assertDatabaseCount('credit_transactions', 0);
+        $this->assertDatabaseHas('payment_unfulfilled_events', [
+            'provider' => 'stripe',
+            'event_id' => 'evt_mismatch_price',
+            'event_kind' => 'topup',
+            'reason' => 'price_mismatch',
+            'status' => 'pending',
+        ]);
+    }
+
+    public function test_webhook_topup_with_mismatched_amount_is_not_credited_and_dead_lettered(): void
+    {
+        $user = $this->makeUser();
+        $package = $this->makeTopupPackage(); // $9.00 = 900 cents
+
+        $event = $this->topUpEventWith($user, $package, 'evt_mismatch_amount', 'price_reveal_100', 500);
+        $signed = $this->signedPayload($event);
+
+        $this->postRaw('/api/stripe/webhook', $signed['payload'], $signed['header'])->assertOk();
+
+        $this->assertSame(0, $user->fresh()->reveal_topup_credits, 'mismatched amount must not credit');
+        $this->assertDatabaseCount('credit_transactions', 0);
+        $this->assertDatabaseHas('payment_unfulfilled_events', [
+            'provider' => 'stripe',
+            'event_id' => 'evt_mismatch_amount',
+            'event_kind' => 'topup',
+            'reason' => 'amount_mismatch',
+        ]);
+    }
+
+    public function test_webhook_topup_with_matching_price_and_amount_credits_once(): void
+    {
+        $user = $this->makeUser();
+        $package = $this->makeTopupPackage();
+
+        $event = $this->topUpEventWith($user, $package, 'evt_match_both', 'price_reveal_100', 900);
+        $signed = $this->signedPayload($event);
+
+        $this->postRaw('/api/stripe/webhook', $signed['payload'], $signed['header'])->assertOk();
+
+        $this->assertSame(100, $user->fresh()->reveal_topup_credits);
+        $this->assertDatabaseCount('credit_transactions', 1);
+        $this->assertDatabaseCount('payment_unfulfilled_events', 0);
+
+        // Same event again: duplicate, still one credit.
+        $this->postRaw('/api/stripe/webhook', $signed['payload'], $signed['header'])->assertOk();
+        $this->assertSame(100, $user->fresh()->reveal_topup_credits);
+        $this->assertDatabaseCount('credit_transactions', 1);
+    }
+
+    public function test_webhook_replayed_event_after_a_mismatch_stays_uncredited(): void
+    {
+        $user = $this->makeUser();
+        $package = $this->makeTopupPackage();
+
+        $event = $this->topUpEventWith($user, $package, 'evt_mismatch_replay', 'price_reveal_100', 500);
+        $signed = $this->signedPayload($event);
+
+        // First delivery: mismatch -> no credit, dead-lettered.
+        $this->postRaw('/api/stripe/webhook', $signed['payload'], $signed['header'])->assertOk();
+        $this->assertSame(0, $user->fresh()->reveal_topup_credits);
+
+        // Replay of the same event: acknowledged as duplicate, still no credit.
+        $this->postRaw('/api/stripe/webhook', $signed['payload'], $signed['header'])->assertOk();
+        $this->assertSame(0, $user->fresh()->reveal_topup_credits);
+        $this->assertDatabaseCount('credit_transactions', 0);
+        $this->assertDatabaseCount('payment_unfulfilled_events', 1);
     }
 }
