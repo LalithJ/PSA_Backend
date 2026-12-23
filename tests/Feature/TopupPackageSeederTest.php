@@ -187,6 +187,47 @@ class TopupPackageSeederTest extends TestCase
         }
     }
 
+    public function test_seeding_over_the_old_catalog_keeps_one_reveal50_and_one_ai_gen200_at_the_new_prices(): void
+    {
+        $this->oldCatalog();
+        $this->setPrices([]);
+        $this->runSeeder();
+
+        // Reused keys: exactly one row each, at the new price.
+        $this->assertSame(1, DB::table('topup_packages')->where('wallet', 'reveal')->where('credits', 50)->count());
+        $this->assertSame(1, DB::table('topup_packages')->where('wallet', 'ai_gen')->where('credits', 200)->count());
+
+        $reveal50 = DB::table('topup_packages')->where('wallet', 'reveal')->where('credits', 50)->first();
+        $this->assertSame('5.00', $reveal50->price);
+        $this->assertSame('Reveal Credits — 50', $reveal50->name);
+        $this->assertSame(1, (int) $reveal50->payment_gateway_required);
+        $this->assertSame(0, (int) $reveal50->is_active, 'no price id -> inactive');
+
+        $ai200 = DB::table('topup_packages')->where('wallet', 'ai_gen')->where('credits', 200)->first();
+        $this->assertSame('5.00', $ai200->price);
+        $this->assertSame('AI Gen Credits — 200', $ai200->name);
+        $this->assertSame(1, (int) $ai200->payment_gateway_required);
+        $this->assertSame(0, (int) $ai200->is_active, 'no price id -> inactive');
+
+        // No duplicate (wallet, credits) anywhere.
+        $dupes = DB::table('topup_packages')
+            ->select('wallet', 'credits', DB::raw('COUNT(*) as n'))
+            ->groupBy('wallet', 'credits')
+            ->having('n', '>', 1)
+            ->get();
+        $this->assertCount(0, $dupes, 'duplicate (wallet, credits) rows: ' . $dupes->toJson());
+
+        // The other old rows are inactive (and kept).
+        foreach (['reveal:10', 'reveal:200', 'ai_gen:50', 'ai_gen:500'] as $key) {
+            [$wallet, $credits] = explode(':', $key);
+            $row = DB::table('topup_packages')->where('wallet', $wallet)->where('credits', (int) $credits)->first();
+            $this->assertNotNull($row, "{$key} must be kept");
+            $this->assertSame(0, (int) $row->is_active, "{$key} must be inactive");
+        }
+
+        $this->assertSame(11, DB::table('topup_packages')->count(), '7 final + 4 old-only rows');
+    }
+
     public function test_direct_purchase_by_a_normal_user_is_refused_on_the_seeded_db(): void
     {
         $this->setPrices([]);
