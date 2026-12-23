@@ -153,8 +153,29 @@ def claim_next_job(cursor, connection, limit=10):
     return None
 
 
+def finish_job(connection, cursor, job_id, status, error=None):
+    """Close the job row: every exit path writes completed_at; failures write
+    error_message. `completed` clears any stale error_message."""
+    if status == "completed":
+        cursor.execute(
+            "UPDATE email_scraper_jobs SET status = 'completed', progress = 100, "
+            "completed_at = NOW(), updated_at = NOW(), error_message = NULL WHERE id = %s",
+            (job_id,),
+        )
+    else:
+        cursor.execute(
+            "UPDATE email_scraper_jobs SET status = 'failed', progress = 100, "
+            "completed_at = NOW(), updated_at = NOW(), error_message = %s WHERE id = %s",
+            ((error or "unknown error")[:1000], job_id),
+        )
+    connection.commit()
+
+
 def process_pending_jobs():
     """Polls database and processes using LinkedIn URL for high accuracy."""
+    connection = None
+    cursor = None
+    job_id = None
     try:
         connection = get_db_connection()
         cursor = connection.cursor(dictionary=True)
@@ -162,8 +183,6 @@ def process_pending_jobs():
         job = claim_next_job(cursor, connection)
 
         if not job:
-            cursor.close()
-            connection.close()
             return
 
         job_id, job_uuid, match_type = job["id"], job["job_uuid"], job["match_type"]
@@ -182,13 +201,7 @@ def process_pending_jobs():
 
         if not linkedin_url:
             print(f"Skipping {person_id}: No LinkedIn URL found.")
-            cursor.execute(
-                "UPDATE email_scraper_jobs SET status = 'failed', progress = 100, error_message = %s WHERE id = %s",
-                ("No LinkedIn URL found for person", job_id),
-            )
-            connection.commit()
-            cursor.close()
-            connection.close()
+            finish_job(connection, cursor, job_id, "failed", "No LinkedIn URL found for person")
             return
 
         # 3. The job is already claimed (`processing`) by claim_next_job.
@@ -204,29 +217,33 @@ def process_pending_jobs():
         # 5. Inject Findings & 6. Finalize with correct status
         if provider_error:
             print(f"Provider failure for job {job_id}: {provider_error}")
-            cursor.execute(
-                "UPDATE email_scraper_jobs SET status = 'failed', progress = 100, error_message = %s WHERE id = %s",
-                (provider_error[:1000], job_id),
-            )
+            finish_job(connection, cursor, job_id, "failed", provider_error)
         elif discovered_value:
             column_name = "email" if match_type == "email" else "phone"
             db_value = json.dumps(discovered_value)
             cursor.execute(f"UPDATE people SET {column_name} = %s WHERE id = %s", (db_value, person_id))
-            cursor.execute("UPDATE email_scraper_jobs SET status = 'completed', progress = 100 WHERE id = %s", (job_id,))
             print(f"Success: Discovered {db_value}")
+            finish_job(connection, cursor, job_id, "completed")
         else:
-            cursor.execute(
-                "UPDATE email_scraper_jobs SET status = 'failed', progress = 100, error_message = %s WHERE id = %s",
-                ("No email found for person", job_id),
-            )
             print("Failed to find data. Status set to failed.")
-
-        connection.commit()
-        cursor.close()
-        connection.close()
+            finish_job(connection, cursor, job_id, "failed", "No email found for person")
 
     except Exception as e:
+        # Never leave a claimed job in `processing`: mark it failed.
         print(f"Error: {e}")
+        if job_id is not None and connection is not None and cursor is not None:
+            try:
+                finish_job(connection, cursor, job_id, "failed", f"Unhandled worker error: {e}")
+            except Exception as inner:
+                print(f"Failed to mark job {job_id} failed: {inner}")
+    finally:
+        try:
+            if cursor is not None:
+                cursor.close()
+            if connection is not None:
+                connection.close()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

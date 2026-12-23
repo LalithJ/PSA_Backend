@@ -253,6 +253,63 @@ class EmailScraperTest(unittest.TestCase):
         conn = self.db.connection()
         self.assertIsNone(self.mod.claim_next_job(conn.cursor(), conn))
 
+    # --- item j.3: completed_at / error_message on every exit path ---------
+
+    def test_success_writes_completed_at(self):
+        self.db.add_job(3)
+        self.db.leads["p-1"] = "https://www.linkedin.com/in/someone"
+
+        self.run_worker(post=lambda *a, **k: provider_response(200, payload=[{"email": "a@b.com"}]))
+
+        job = self.db.jobs[3]
+        self.assertEqual("completed", job["status"])
+        self.assertEqual("NOW", job["completed_at"])
+        self.assertIsNone(job["error_message"])
+        self.assertEqual('["a@b.com"]', self.db.people["p-1"]["email"])
+
+    def test_empty_provider_result_marks_failed_with_error_message_and_completed_at(self):
+        self.db.add_job(4)
+        self.db.leads["p-1"] = "https://www.linkedin.com/in/someone"
+
+        self.run_worker(post=lambda *a, **k: provider_response(200, payload=[]))
+
+        job = self.db.jobs[4]
+        self.assertEqual("failed", job["status"])
+        self.assertEqual("NOW", job["completed_at"])
+        self.assertEqual("No email found for person", job["error_message"])
+
+    def test_missing_lead_url_marks_failed_with_error_message_and_completed_at(self):
+        self.db.add_job(5)
+
+        self.run_worker()
+
+        job = self.db.jobs[5]
+        self.assertEqual("failed", job["status"])
+        self.assertEqual("NOW", job["completed_at"])
+        self.assertEqual("No LinkedIn URL found for person", job["error_message"])
+
+    def test_unhandled_exception_marks_the_job_failed_not_processing(self):
+        self.db.add_job(6)
+        self.db.leads["p-1"] = "https://www.linkedin.com/in/someone"
+
+        def boom(*a, **k):
+            raise RuntimeError("unexpected provider crash")
+
+        self.run_worker(post=boom)
+
+        job = self.db.jobs[6]
+        self.assertEqual("failed", job["status"])
+        self.assertEqual("NOW", job["completed_at"])
+        self.assertIn("unexpected provider crash", job["error_message"])
+
+    def test_timeout_still_writes_completed_at(self):
+        self.db.add_job(7)
+        self.db.leads["p-1"] = "https://www.linkedin.com/in/someone"
+
+        self.run_worker(post=mock.Mock(side_effect=requests.Timeout("slow")))
+
+        self.assertEqual("NOW", self.db.jobs[7]["completed_at"])
+
 
 if __name__ == "__main__":
     unittest.main()
