@@ -11,7 +11,11 @@ class DatabaseSeeder extends Seeder
         $this->call([
             SubscriptionPlanSeeder::class,
             TopupPackageSeeder::class,
-            PeopleSeeder::class,
         ]);
+
+        // Sample people are demo data: local/testing only, never production.
+        if (app()->environment(['local', 'testing'])) {
+            $this->call(PeopleSeeder::class);
+        }
     }
 }
