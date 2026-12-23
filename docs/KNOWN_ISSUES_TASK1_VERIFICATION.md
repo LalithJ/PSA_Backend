@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-23
 **Scope:** VERIFY ONLY. No application code changed. Reproducers live in
-`tests/Feature/KnownIssueReproTest.php`, tagged `#[Group('known-issue')]`.
+`tests/Feature/CreditFlowRegressionTest.php`, tagged `#[Group('known-issue')]`.
 Run: `php vendor/bin/phpunit --group known-issue` → **15 tests, 92 assertions, green**
 (each test asserts the CURRENT behaviour; a failure means the code changed and the finding
 must be re-reviewed).
@@ -92,7 +92,7 @@ defect does not exist / works correctly) · PARTIAL · NOT TESTED.
   → **NOT REPRODUCED** (works): a reveal request and `email-scraper:reconcile` run in two PHP
   processes at the same instant; the hold row lock serializes them and the outcome is always
   exactly one of captured (0 credits, 1 reveal) or released (1 credit, 0 reveals), with a refund
-  ledger row iff released. (Sequential variants remain in `KnownIssueReproTest`.)
+  ledger row iff released. (Sequential variants remain in `CreditFlowRegressionTest`.)
 - **releaseHold with missing user:** `test_F_release_hold_for_missing_user_still_writes_a_refund_ledger_row`
   → **REPRODUCED**: `CreditService.php:214` guards the wallet increment with `if ($user)`
   but still inserts the `reveal_credit_refund` ledger row (:222). With the user row gone the
@@ -137,7 +137,7 @@ dropped (finding A). The TTL split (Task 2) addresses the queued-vs-running dist
 
 - Local MySQL (Laragon 8.4) was not running at session start; started with
   `mysqld.exe --defaults-file=...\my.ini`. Test DB `people_search_gui_test`.
-- Only files added: `tests/Feature/KnownIssueReproTest.php`, this doc.
+- Only files added: `tests/Feature/CreditFlowRegressionTest.php`, this doc.
 - **Full suite:** `php vendor/bin/phpunit` → **369 tests, 2176 assertions, OK, exit 0**
   (8:54; 1 PHPUnit deprecation, pre-existing).
 

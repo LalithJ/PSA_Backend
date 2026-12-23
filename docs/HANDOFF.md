@@ -42,7 +42,7 @@ code and diffs, and checks the evidence in your reports.
 
 Task 1 (verify only): DONE. See docs/KNOWN\_ISSUES\_TASK1\_VERIFICATION.md and
 
-tests/Feature/KnownIssueReproTest.php (group known-issue).
+tests/Feature/CreditFlowRegressionTest.php (group known-issue).
 
 
 

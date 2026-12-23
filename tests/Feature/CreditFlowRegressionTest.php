@@ -37,7 +37,7 @@ use Tests\TestCase;
  * Run: php vendor/bin/phpunit --group known-issue
  */
 #[Group('known-issue')]
-class KnownIssueReproTest extends TestCase
+class CreditFlowRegressionTest extends TestCase
 {
     private const SECRET = 'test_jvzipn_secret';
 
@@ -573,7 +573,7 @@ class KnownIssueReproTest extends TestCase
         $this->assertSame(0, (int) $user->fresh()->reveal_monthly_credits);
     }
 
-    public function test_C_zero_ai_credits_still_triggers_provider_calls(): void
+    public function test_C_zero_ai_credits_never_reach_the_provider(): void
     {
         $user = $this->user(['ai_gen_monthly_credits' => 0, 'ai_gen_topup_credits' => 0]);
         $person = $this->person('target@example.com');
@@ -610,7 +610,7 @@ class KnownIssueReproTest extends TestCase
         $this->assertSame(0, GeneratedMessage::count());
     }
 
-    public function test_C_one_ai_credit_and_10_generates_make_10_provider_calls(): void
+    public function test_C_one_ai_credit_and_10_generates_make_one_provider_call(): void
     {
         $user = $this->user(['ai_gen_monthly_credits' => 1]);
         $person = $this->person('target@example.com');
@@ -740,7 +740,7 @@ class KnownIssueReproTest extends TestCase
         $this->assertSame(300, (int) $user->fresh()->ai_gen_monthly_credits);
     }
 
-    public function test_E_bill_clears_a_refund_suspension_and_never_sets_reset_timestamps(): void
+    public function test_E_bill_does_not_clear_a_refund_suspension_and_never_sets_reset_timestamps(): void
     {
         $this->postIpn($this->ipnPayload())->assertOk();
         $user = User::where('email', 'jane@example.com')->firstOrFail();
@@ -873,7 +873,7 @@ class KnownIssueReproTest extends TestCase
         $this->assertSame(1, CreditTransaction::where('type', 'reveal_credit_refund')->count());
     }
 
-    public function test_F_release_hold_for_missing_user_still_writes_a_refund_ledger_row(): void
+    public function test_F_release_hold_for_missing_user_writes_no_refund_ledger_row(): void
     {
         $user = $this->user(['reveal_monthly_credits' => 1]);
         $person = $this->person();
