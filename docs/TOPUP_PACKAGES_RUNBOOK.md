@@ -27,6 +27,10 @@ Rules enforced by `database/seeders/TopupPackageSeeder.php`:
 - an existing non-empty `stripe_price_id` is **never** overwritten with a blank value;
 - rows not in the catalog (the old six) are set `is_active = false` and **kept** — credit
   history (`credit_transactions.reference_id`) still references them.
+- the one-time migration `2026_12_23_000002_delete_retired_topup_packages` then **deletes**
+  the four retired rows — `(reveal, 10)`, `(reveal, 200)`, `(ai_gen, 50)`, `(ai_gen, 500)` —
+  only when `is_active = 0` (an accidentally re-activated row is left for manual review).
+  The seven final packages are never touched; re-running the migration is a no-op.
 
 ## Creating the Stripe one-time prices
 
@@ -78,6 +82,7 @@ After the code is deployed and the `.env` is updated:
 
 ```bash
 php artisan config:clear
+php artisan migrate --force          # runs 2026_12_23_000002 (deletes the 4 retired rows, inactive only)
 php artisan db:seed --class=TopupPackageSeeder --force
 ```
 
@@ -90,8 +95,9 @@ ORDER BY wallet, credits;
 ```
 
 Expected: 7 catalog rows with `payment_gateway_required = 1`; those with an env price id
-have `is_active = 1` and the `price_...` id; the old rows (reveal 10/200, ai_gen 50/500) are
-still present with `is_active = 0`.
+have `is_active = 1` and the `price_...` id; the four retired rows (reveal 10/200, ai_gen
+50/500) are gone once the `2026_12_23_000002` migration has run (`php artisan migrate --force`
+— it runs automatically on deploy).
 
 Re-running the seeder is safe: it never duplicates rows and never blanks a stored price id.
 

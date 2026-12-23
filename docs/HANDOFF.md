@@ -4,7 +4,7 @@
 
 Repo: M:\\Projects\\Laravel\\PSA\\PSA\_Updated\_Version\\psb
 
-Branch: audit/credit-flow-verification (unpushed; latest commit f8b9a3e)
+Branch: audit/credit-flow-verification (unpushed; latest commit 1329788)
 
 
 
@@ -191,6 +191,16 @@ Task 2 (fixes), commits on this branch:
 &#x20;      unfulfilled currency\_mismatch. StripeCheckoutWebhookTest 29 tests, 132 assertions OK.
 
 &#x20;      Full PHP suite NOT re-run after q (last full run: 407 tests OK at item o).
+
+\[x] p. One-time migration deleting the retired top-up packages: DONE.
+
+&#x20;      migration 2026\_12\_23\_000002\_delete\_retired\_topup\_packages deletes (reveal,10),
+
+&#x20;      (reveal,200), (ai\_gen,50), (ai\_gen,500) only when is\_active=0; idempotent; final seven
+
+&#x20;      untouched. Test: TopupPackageRetiredCleanupTest (3 tests) - 11 rows -> 7, rerun no-op,
+
+&#x20;      active retired row kept. Local dev DB people\_search\_gui migrated: 7 rows left.
 
 
 
