@@ -66,9 +66,13 @@ class SearchJobService
      */
     protected function createOrReuse(User $user, array $params): array
     {
-        // PERMANENT, all-status dedup: reuse any job with the same criteria.
+        // Dedup: reuse any job with the same criteria EXCEPT technical failures.
+        // A failed / provider-timed-out fingerprint must allow a fresh job; a
+        // succeeded or no_results job stays reusable.
         $existing = SearchJob::query()
             ->where('fingerprint', $this->fingerprint($params))
+            ->whereNotIn('status', [SearchJob::STATUS_FAILED, SearchJob::STATUS_TIMED_OUT])
+            ->orderByDesc('created_at')
             ->first();
 
         if ($existing) {

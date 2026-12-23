@@ -247,13 +247,12 @@ class SearchJobServiceDedupTest extends TestCase
         $this->assertSame(0, \App\Models\SearchJobSubscriber::count(), 'the owner must not be added as a subscriber');
     }
 
-    /** (2) Also reused when the prior terminal job succeeded / failed / timed_out. */
-    public function test_reuse_covers_every_terminal_status(): void
+    /** (2) Reused when the prior terminal job succeeded / no_results. */
+    public function test_reuse_covers_successful_terminal_statuses_only(): void
     {
         foreach ([
             SearchJob::STATUS_SUCCEEDED,
-            SearchJob::STATUS_FAILED,
-            'timed_out',
+            SearchJob::STATUS_NO_RESULTS,
         ] as $i => $status) {
             $owner = $this->makeUser("o{$i}@example.com");
             $second = $this->makeUser("s{$i}@example.com");
@@ -270,6 +269,29 @@ class SearchJobServiceDedupTest extends TestCase
             $this->assertSame($prior->uuid, $res['jobUuid']);
             $this->assertSame($before, SearchJob::count(), "no new job for {$status}");
             $this->assertSame(0, $calls, "no provider call for {$status}");
+        }
+    }
+
+    /** (2b) A failed / timed_out fingerprint must allow a fresh job. */
+    public function test_failed_or_timed_out_fingerprint_allows_a_fresh_job(): void
+    {
+        $calls = 0;
+
+        foreach ([SearchJob::STATUS_FAILED, SearchJob::STATUS_TIMED_OUT] as $i => $status) {
+            $owner = $this->makeUser("fo{$i}@example.com");
+            $second = $this->makeUser("fs{$i}@example.com");
+            $name = "retry{$i}";
+            $prior = $this->makeTerminalJob($owner, $this->fingerprintOf($name), $status);
+
+            $before = SearchJob::count();
+            $callsBefore = $calls;
+            $service = new SearchJobService($this->spyProvider($calls));
+            $res = $service->findOrCreate($second, ['name' => $name]);
+
+            $this->assertFalse($res['reused'], "a {$status} job must not be reused");
+            $this->assertNotSame($prior->uuid, $res['jobUuid'], 'a fresh job uuid is returned');
+            $this->assertSame($before + 1, SearchJob::count(), "a fresh job is created after {$status}");
+            $this->assertSame($callsBefore + 1, $calls, "provider start() runs for the fresh job after {$status}");
         }
     }
 
