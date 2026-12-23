@@ -4,7 +4,7 @@
 
 Repo: M:\\Projects\\Laravel\\PSA\\PSA\_Updated\_Version\\psb
 
-Branch: audit/credit-flow-verification (unpushed; latest commit 7f8d068)
+Branch: audit/credit-flow-verification (unpushed; latest commit 14492ea)
 
 
 
@@ -265,6 +265,40 @@ Task 2 (fixes), commits on this branch:
 &#x20;      Top\-up checkout/webhook + JVZoo IPN untouched. DB columns kept (deprecated in docs).
 
 &#x20;      Decision recorded in docs/DECISIONS.md + agent.md + README.md + this file + tag/commit messages.
+
+\[x] t. Six hardening items + applySubscription cleanup: DONE.
+
+&#x20;      1. (ff12e13) search-jobs:run orders active jobs by oldest updated\_at (+uuid), not
+
+&#x20;         newest created\_at. Test: 3 active, limit 2 -> two oldest-updated picked.
+
+&#x20;      2. (cc707dc) createOrReuse never reuses failed / timed\_out fingerprints; succeeded and
+
+&#x20;         no\_results stay reusable. Tests updated + fresh-job test added.
+
+&#x20;      3. (c728459) TopupController catches Stripe ApiErrorException -> 502 (no stack/secrets);
+
+&#x20;         webhook dead-letters paid checkouts with no package/plan (reason missing\_metadata) and
+
+&#x20;         incomplete-metadata path alerts OPS\_ALERT\_EMAIL (ids-only metadata asserted).
+
+&#x20;      4. (cf1f3cd) processDiscovery: person-level lock, ONE open email\_scraper\_job per
+
+&#x20;         (person,type) shared across users; a second user attaches their own hold; reconciler
+
+&#x20;         captures/releases each hold. Tests: sequential two users + parallel two-process test.
+
+&#x20;      5. (2e52bca) analytics reads filters.title (the key PeopleController stores), window starts
+
+&#x20;         at subDays(days-1)->startOfDay(), buckets stay ordered. Test writes via /api/people/search.
+
+&#x20;      6. (6d82c34) logout handles a Sanctum TransientToken (cookie/session auth). Tests: bearer
+
+&#x20;         token revoked; transient token returns 200.
+
+&#x20;      + (14492ea) SubscriptionService::applySubscription had NO callers -> class deleted.
+
+&#x20;      Full PHP suite NOT re-run for t (per-item filters only).
 
 
 
