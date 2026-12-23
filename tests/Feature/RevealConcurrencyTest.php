@@ -154,7 +154,12 @@ class RevealConcurrencyTest extends TestCase
      */
     private function childScript(string $kind): string
     {
+        static $written = [];
+
         $path = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'psb_child_' . $kind . '.php';
+        if (isset($written[$kind]) && is_file($path)) {
+            return $path;
+        }
 
         $base = var_export(base_path(), true);
 
@@ -163,7 +168,8 @@ class RevealConcurrencyTest extends TestCase
 <?php
 require {$base} . '/vendor/autoload.php';
 \$app = require {$base} . '/bootstrap/app.php';
-[\$s, \$method, \$uri, \$token, \$body, \$startAt] = array_pad(\$argv, 6, '');
+[\$s, \$method, \$uri, \$token, \$body, \$startAt, \$resultPath] = array_pad(\$argv, 7, '');
+if (\$resultPath !== '') { @file_put_contents(\$resultPath . '.start', (string) getmypid()); }
 if (\$startAt !== '') { \$w = ((float) \$startAt) - microtime(true); if (\$w > 0) { usleep((int) (\$w * 1_000_000)); } }
 \$kernel = \$app->make(Illuminate\\Contracts\\Http\\Kernel::class);
 \$request = Illuminate\\Http\\Request::create(\$uri, strtoupper(\$method), [], [], [], [
@@ -173,10 +179,14 @@ if (\$startAt !== '') { \$w = ((float) \$startAt) - microtime(true); if (\$w > 0
 ], \$body);
 try {
     \$response = \$kernel->handle(\$request);
-    echo json_encode(['status' => \$response->getStatusCode(), 'body' => \$response->getContent(), 'pid' => getmypid()]);
+    \$out = json_encode(['status' => \$response->getStatusCode(), 'body' => \$response->getContent(), 'pid' => getmypid()], JSON_INVALID_UTF8_SUBSTITUTE);
+    if (\$resultPath !== '') { @file_put_contents(\$resultPath, (string) \$out); }
+    echo \$out;
     \$kernel->terminate(\$request, \$response);
 } catch (Throwable \$e) {
-    echo json_encode(['status' => 0, 'error' => get_class(\$e) . ': ' . \$e->getMessage()]);
+    \$out = json_encode(['status' => 0, 'error' => get_class(\$e) . ': ' . \$e->getMessage()], JSON_INVALID_UTF8_SUBSTITUTE);
+    if (\$resultPath !== '') { @file_put_contents(\$resultPath, (string) \$out); }
+    echo \$out;
 }
 PHP;
         } else {
@@ -184,20 +194,30 @@ PHP;
 <?php
 require {$base} . '/vendor/autoload.php';
 \$app = require {$base} . '/bootstrap/app.php';
-[, \$command, \$startAt] = array_pad(\$argv, 3, '');
+[, \$command, \$startAt, \$resultPath] = array_pad(\$argv, 4, '');
+if (\$resultPath !== '') { @file_put_contents(\$resultPath . '.start', (string) getmypid()); }
 if (\$startAt !== '') { \$w = ((float) \$startAt) - microtime(true); if (\$w > 0) { usleep((int) (\$w * 1_000_000)); } }
 \$kernel = \$app->make(Illuminate\\Contracts\\Console\\Kernel::class);
 \$kernel->bootstrap();
 try {
     \$exit = Illuminate\\Support\\Facades\\Artisan::call(\$command);
-    echo json_encode(['exit' => \$exit, 'out' => Illuminate\\Support\\Facades\\Artisan::output(), 'pid' => getmypid()]);
+    \$out = json_encode(['exit' => \$exit, 'out' => Illuminate\\Support\\Facades\\Artisan::output(), 'pid' => getmypid()], JSON_INVALID_UTF8_SUBSTITUTE);
+    if (\$resultPath !== '') { @file_put_contents(\$resultPath, (string) \$out); }
+    echo \$out;
 } catch (Throwable \$e) {
-    echo json_encode(['exit' => -1, 'error' => get_class(\$e) . ': ' . \$e->getMessage()]);
+    \$out = json_encode(['exit' => -1, 'error' => get_class(\$e) . ': ' . \$e->getMessage()], JSON_INVALID_UTF8_SUBSTITUTE);
+    if (\$resultPath !== '') { @file_put_contents(\$resultPath, (string) \$out); }
+    echo \$out;
 }
 PHP;
         }
 
-        file_put_contents($path, $body);
+        // Write once, atomically: a child that starts while the script is being
+        // truncated can read an empty file, exit 0 and print nothing.
+        $tmp = $path . '.' . getmypid() . '.tmp';
+        file_put_contents($tmp, $body);
+        rename($tmp, $path);
+        $written[$kind] = true;
 
         return $path;
     }
@@ -222,8 +242,13 @@ PHP;
 
         $procs = [];
         $pipes = [];
+        $resultFiles = [];
 
         foreach ($specs as $i => $spec) {
+            $resultFiles[$i] = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'psb_child_result_' . $i . '_' . getmypid() . '.json';
+            @unlink($resultFiles[$i]);
+            @unlink($resultFiles[$i] . '.start');
+
             if ($spec['kind'] === 'http') {
                 $cmd = [
                     PHP_BINARY,
@@ -233,6 +258,7 @@ PHP;
                     $spec['token'],
                     json_encode($spec['body'] ?? []),
                     (string) $startAt,
+                    $resultFiles[$i],
                 ];
             } else {
                 $cmd = [
@@ -240,6 +266,7 @@ PHP;
                     $this->childScript('artisan'),
                     $spec['command'],
                     (string) $startAt,
+                    $resultFiles[$i],
                 ];
             }
 
@@ -252,8 +279,16 @@ PHP;
             $stderr = stream_get_contents($pipes[$i][2]);
             fclose($pipes[$i][1]);
             fclose($pipes[$i][2]);
-            proc_close($proc);
-            $out[$i] = json_decode(trim((string) $stdout), true) ?? ['status' => 0, 'raw' => $stdout, 'stderr' => $stderr];
+            $exit = proc_close($proc);
+            $decoded = json_decode(trim((string) $stdout), true);
+            if (! is_array($decoded) && is_file($resultFiles[$i])) {
+                $decoded = json_decode(trim((string) file_get_contents($resultFiles[$i])), true);
+            }
+            $out[$i] = is_array($decoded)
+                ? $decoded + ['exit' => $exit, 'stderr' => $stderr]
+                : ['status' => 0, 'raw' => $stdout, 'stderr' => $stderr, 'exit' => $exit,
+                    'started' => is_file($resultFiles[$i] . '.start'),
+                    'result_file' => is_file($resultFiles[$i]) ? file_get_contents($resultFiles[$i]) : null];
         }
 
         return $out;
@@ -328,7 +363,7 @@ PHP;
         $hold = CreditHold::firstOrFail();
 
         // The worker finished with a value (so a reveal would capture) but the
-        // job is marked failed (so the reconciler would release) — force the race.
+        // job is marked failed (so the reconciler would release) â€” force the race.
         $person->update(['email' => 'found@example.com']);
         $job->update(['status' => 'failed', 'progress' => 100]);
 
@@ -349,7 +384,7 @@ PHP;
         $this->assertNotSame(getmypid(), (int) ($results[0]['pid'] ?? 0));
 
         // Invariant: either captured (0 credits, 1 reveal) or released (1 credit,
-        // 0 reveals) — never both, never neither.
+        // 0 reveals) â€” never both, never neither.
         if ($hold->status === 'captured') {
             $this->assertSame(0, $credits, 'captured must keep the credit');
             $this->assertSame(1, $reveals, 'captured must write the reveal');
