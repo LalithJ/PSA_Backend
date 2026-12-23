@@ -4,7 +4,7 @@
 
 Repo: M:\\Projects\\Laravel\\PSA\\PSA\_Updated\_Version\\psb
 
-Branch: audit/credit-flow-verification (unpushed; latest commit 1329788)
+Branch: audit/credit-flow-verification (unpushed; latest commit 4a3e04d)
 
 
 
@@ -201,6 +201,32 @@ Task 2 (fixes), commits on this branch:
 &#x20;      untouched. Test: TopupPackageRetiredCleanupTest (3 tests) - 11 rows -> 7, rerun no-op,
 
 &#x20;      active retired row kept. Local dev DB people\_search\_gui migrated: 7 rows left.
+
+\[x] r. Search/import hardening: DONE.
+
+&#x20;      1. (e0b74fa) client results() 409 not_ready -> ProviderResultsNotReadyException; runner
+
+&#x20;         keeps the job running (note results\_not\_ready, fingerprint intact). Test: 409 then 200 ->
+
+&#x20;         succeeded, not no\_results, fingerprint released only on success.
+
+&#x20;      2. (1a71fa6) importer: per-record savepoint + try/catch; existing linkedin\_url with a
+
+&#x20;         different id -> skip record (no duplicate, no clobber); missing first/last name -> skip;
+
+&#x20;         non-null email/phone never overwritten with null. Tests: 3 added.
+
+&#x20;      3. (f94d8dd) runner counts importer failures on attempt metadata.import\_failures, fails
+
+&#x20;         terminally at config('searchjobs.import\_failure\_limit', 3); stale\_job\_age\_seconds
+
+&#x20;         default 3600 -> 1800 (30 min). Test: 3 failing ticks -> failed.
+
+&#x20;      4. (4a3e04d) 2026\_12\_21\_000003 FK migration guarded for non-MySQL; schema dump
+
+&#x20;         synced to ON DELETE RESTRICT; MigrationsTest asserts dump + live FK.
+
+&#x20;      DEFERRED (Stripe subscription campaign): annual billing in applySubscription + guards.
 
 
 
