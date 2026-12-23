@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Services\SearchJobs\PythonProviderServiceClient;
 use App\Services\SearchJobs\ProviderJobNotFoundException;
+use App\Services\SearchJobs\ProviderResultsNotReadyException;
 use App\Services\SearchJobs\SearchProviderContract;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Config;
@@ -17,7 +18,7 @@ use Tests\TestCase;
  * Uses Http::fake() so no live network / DB / vendor call is made. Verifies:
  *   - the exact method/path/headers/payload mapping (criteria ONLY, no api_order),
  *   - the STATUS TRANSLATION into the contract's `state` vocabulary,
- *   - results (incl. 409 not_ready -> empty),
+ *   - results (incl. 409 not_ready -> retryable exception),
  *   - failure (non-2xx -> RuntimeException),
  *   - acknowledgement,
  *   - contract conformance.
@@ -166,7 +167,7 @@ class PythonProviderServiceClientTest extends TestCase
         $this->assertSame([], (new PythonProviderServiceClient())->results('ref-n'));
     }
 
-    public function test_results_409_not_ready_is_empty_not_error(): void
+    public function test_results_409_not_ready_raises_the_retryable_exception(): void
     {
         Http::fake([
             $this->base() . '/internal/jobs/ref-r/results' => Http::response([
@@ -174,7 +175,8 @@ class PythonProviderServiceClientTest extends TestCase
             ], 409),
         ]);
 
-        $this->assertSame([], (new PythonProviderServiceClient())->results('ref-r'));
+        $this->expectException(ProviderResultsNotReadyException::class);
+        (new PythonProviderServiceClient())->results('ref-r');
     }
 
     public function test_results_404_raises_typed_not_found_exception(): void

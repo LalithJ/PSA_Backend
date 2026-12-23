@@ -8,6 +8,7 @@ use App\Models\User;
 use App\Services\PromotedDataImporter;
 use App\Services\SearchJobs\SearchJobRunner;
 use App\Services\SearchJobs\ProviderJobNotFoundException;
+use App\Services\SearchJobs\ProviderResultsNotReadyException;
 use App\Services\SearchJobs\SearchProviderContract;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Schema;
@@ -243,6 +244,41 @@ class SearchJobRealtimePollTest extends TestCase
         $this->assertSame(66, (int) $job->progress);
         $this->assertSame(0, $importerCalls);
         $this->assertArrayNotHasKey('already', $out);
+    }
+
+    public function test_results_409_then_200_keeps_the_job_running_then_succeeds(): void
+    {
+        $user = $this->user();
+        $job = $this->makeJob($user, SearchJob::STATUS_RUNNING, 40);
+        $fingerprint = $job->active_fingerprint;
+
+        $provider = \Mockery::mock(SearchProviderContract::class);
+        $provider->shouldReceive('status')->andReturn(['state' => 'completed', 'progress' => 100]);
+        $provider->shouldReceive('results')->once()
+            ->andThrow(new ProviderResultsNotReadyException('409 not_ready'));
+        $provider->shouldReceive('results')->once()
+            ->andReturn([['promoted_data' => ['people' => ['id' => 'p1', 'first_name' => 'A', 'last_name' => 'B']]]]);
+        $provider->shouldReceive('acknowledge')->andReturn([]);
+
+        $calls = 0;
+        $runner = new SearchJobRunner($provider, $this->fakeImporter($calls));
+
+        // First tick: 409 not_ready -> still running, fingerprint intact, not no_results.
+        $out = $runner->runJob($job->uuid);
+        $fresh = SearchJob::query()->where('uuid', $job->uuid)->firstOrFail();
+        $this->assertSame(SearchJob::STATUS_RUNNING, $fresh->status);
+        $this->assertSame($fingerprint, $fresh->active_fingerprint, 'fingerprint must stay held while running');
+        $this->assertNull($fresh->completed_at);
+        $this->assertSame('results_not_ready', $out['note'] ?? null);
+        $this->assertSame(0, $calls, 'nothing imported on 409');
+
+        // Second tick: 200 -> imported, succeeded, fingerprint released.
+        $out2 = $runner->runJob($job->uuid);
+        $fresh->refresh();
+        $this->assertSame(SearchJob::STATUS_SUCCEEDED, $fresh->status);
+        $this->assertNull($fresh->active_fingerprint);
+        $this->assertSame(1, $calls);
+        $this->assertSame(SearchJob::STATUS_SUCCEEDED, $out2['status']);
     }
 
     public function test_transient_provider_error_keeps_job_running_and_fingerprint_intact(): void

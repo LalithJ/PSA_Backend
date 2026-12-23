@@ -279,6 +279,10 @@ class SearchJobRunner
             // The provider job is definitively gone -> TERMINAL failure (mirrors the
             // status() 404 path); do NOT leave it running.
             return $this->finalizeFailure($job, 'Provider job not found (results)', 'provider_job_not_found');
+        } catch (ProviderResultsNotReadyException $e) {
+            // 409 not_ready: retryable. Keep the job running (fingerprint intact)
+            // so a later tick can fetch the results; never finalize as no_results.
+            return ['uuid' => $job->uuid, 'status' => $job->status, 'note' => 'results_not_ready'];
         } catch (\Throwable $e) {
             // results fetch failed -> leave running (not a retry, a later tick)
             return ['uuid' => $job->uuid, 'status' => $job->status, 'note' => 'results_unavailable'];

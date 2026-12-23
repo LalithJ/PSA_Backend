@@ -119,7 +119,9 @@ class PythonProviderServiceClient implements SearchProviderContract
      * Fetch promoted records for a completed job.
      *
      * Returns array of ['recordId','identityKey','promoted_data'] as the contract
-     * promises. `no_results` -> empty; a defensive `409 not_ready` -> empty.
+     * promises. `no_results` -> empty. A 409 not_ready is RETRYABLE and throws
+     * ProviderResultsNotReadyException so the runner leaves the job running
+     * (returning [] here would finalize it as no_results and poison the result).
      */
     public function results(string $providerReference): array
     {
@@ -127,9 +129,12 @@ class PythonProviderServiceClient implements SearchProviderContract
             $this->baseUrl . '/internal/jobs/' . rawurlencode($providerReference) . '/results'
         );
 
-        // 409 not_ready (race): never crash the runner - treat as empty.
+        // 409 not_ready (race): the service is still materialising results.
+        // Retryable - the runner keeps the job running and polls again.
         if ($resp->status() === 409) {
-            return [];
+            throw new ProviderResultsNotReadyException(
+                'Python provider results not ready (409): ' . $providerReference
+            );
         }
         // 404: the provider job is gone (vanished between status and results).
         // MIRRORS status(): a definitive, TERMINAL failure - NOT a transient that
