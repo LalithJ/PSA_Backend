@@ -4,7 +4,7 @@
 
 Repo: M:\\Projects\\Laravel\\PSA\\PSA\_Updated\_Version\\psb
 
-Branch: audit/credit-flow-verification (unpushed; latest commit 100a095)
+Branch: audit/credit-flow-verification (unpushed; latest commit 539efe2)
 
 
 
@@ -121,6 +121,24 @@ Task 2 (fixes), commits on this branch:
 &#x20;      4. (100a095) 429: bounded retry (4 attempts, 2/4/8s backoff, Retry-After clamped to 60s)
 
 &#x20;         inside the lease; per-worker provider concurrency cap (MAX\_CONCURRENT\_PROVIDER\_CALLS=1).
+
+\[x] m. Expired AI holds + top-up direct-add: DONE.
+
+&#x20;      1. (145fd7b) ai-holds:release-expired: refunds held ai\_gen holds past expires\_at to the same
+
+&#x20;         wallet; never releases a hold with a completed message; idempotent; per-hold try/catch;
+
+&#x20;         scheduled every minute with withoutOverlapping(10). Tests: crash-sim -> travel -> run ->
+
+&#x20;         balance restored + ai\_gen\_credit\_refund row (AiHoldReconcileTest, 6 tests).
+
+&#x20;      2. (539efe2) TopUpService::purchase() refuses direct-add (payment\_gateway\_required=false)
+
+&#x20;         unless caller is admin (ADMIN\_EMAILS) or config('topup.allow\_direct\_add') (default
+
+&#x20;         false, config/topup.php). Existing direct-purchase test flipped to expect 422; admin and
+
+&#x20;         flag-on tests added.
 
 
 
