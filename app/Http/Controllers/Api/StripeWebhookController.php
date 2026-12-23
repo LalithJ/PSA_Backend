@@ -3,10 +3,8 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
-use App\Models\SubscriptionPlan;
 use App\Models\TopupPackage;
 use App\Services\Payments\UnfulfilledPayments;
-use App\Services\SubscriptionService;
 use App\Services\TopUpService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -19,11 +17,16 @@ use Stripe\Webhook;
 /**
  * Stripe webhook handler.
  *
+ * DECISION (2026-12): Stripe is used ONLY for top-up packages. Main plans and
+ * subscriptions are sold ONLY through JVZoo (JVZIPN). Any Stripe subscription /
+ * invoice / customer-subscription event that still arrives applies NO plan: it
+ * is recorded in payment_unfulfilled_events, alerts OPS_ALERT_EMAIL (ids only)
+ * and is acknowledged with 200. See docs/DECISIONS.md.
+ *
  * Listens for `checkout.session.completed` events and fulfils the order by
  * reading the session metadata we attached when creating the Checkout Session:
  *
  *   - metadata['package_id']  -> a top-up -> TopUpService::applyTopUp()
- *   - metadata['plan_id']     -> a subscription -> SubscriptionService::applySubscription()
  *
  * The signature is verified with the Stripe webhook secret before any
  * fulfilment runs, so only genuine Stripe events are processed.
@@ -45,9 +48,14 @@ class StripeWebhookController extends Controller
         'checkout.session.async_payment_succeeded',
     ];
 
+    /** Retired Stripe subscription event families (never fulfil a plan). */
+    private const RETIRED_SUBSCRIPTION_PREFIXES = [
+        'customer.subscription.',
+        'invoice.',
+    ];
+
     public function __construct(
         private TopUpService $topUps,
-        private SubscriptionService $subscriptions,
         private UnfulfilledPayments $unfulfilled,
         private ?object $stripe = null,
     ) {
@@ -81,6 +89,12 @@ class StripeWebhookController extends Controller
         }
 
         if (!in_array($event->type, self::FULFILLING_EVENTS, true)) {
+            // Retired Stripe subscription/invoice events: never apply a plan.
+            // Record + alert for manual review and acknowledge (200).
+            if ($this->isRetiredSubscriptionEvent((string) $event->type)) {
+                $this->recordRetiredSubscription($event, (string) ($event->id ?? ''), $event->data->object ?? null);
+            }
+
             return response()->json(['received' => true]);
         }
 
@@ -107,8 +121,10 @@ class StripeWebhookController extends Controller
         try {
             if (!empty($metadata['package_id'])) {
                 $this->fulfilTopUp($session, $metadata, $eventId, (string) $event->type);
-            } elseif (!empty($metadata['plan_id'])) {
-                $this->fulfilSubscription($metadata, $eventId, (string) $event->type);
+            } elseif (!empty($metadata['plan_id']) || ($session->mode ?? null) === 'subscription') {
+                // Stripe subscriptions are retired: no plan is applied; the event
+                // is dead-lettered + alerted and acknowledged (200).
+                $this->recordRetiredSubscription($event, $eventId, $session);
             }
         } catch (\Throwable $e) {
             // Release the claim so Stripe's retry can fulfil the event. If the
@@ -286,35 +302,51 @@ class StripeWebhookController extends Controller
     }
 
     /**
-     * Assign the user to the confirmed subscription plan and reset allowances.
-     *
-     * A missing plan or user id is dead-lettered (event_kind: subscription)
-     * before returning 200, so a paid subscription is never lost silently.
+     * True for the retired Stripe subscription event families (customer.
+     * subscription.*, invoice.*). These never fulfil a plan any more.
      */
-    private function fulfilSubscription($metadata, string $eventId = '', string $eventType = ''): void
+    private function isRetiredSubscriptionEvent(string $type): bool
     {
-        $plan = SubscriptionPlan::find((int) $metadata['plan_id']);
-        $userId = (int) ($metadata['user_id'] ?? null);
-
-        if (!$plan || !$userId) {
-            Log::warning('Stripe webhook: subscription metadata incomplete; no plan applied.', [
-                'plan_id' => $metadata['plan_id'] ?? null,
-                'user_id' => $metadata['user_id'] ?? null,
-            ]);
-
-            $this->unfulfilled->record('stripe', $eventId, 'subscription', [
-                'event_type' => $eventType,
-                'reference' => (string) ($metadata['plan_id'] ?? ''),
-                'metadata' => [
-                    'plan_id' => $metadata['plan_id'] ?? null,
-                    'user_id' => $metadata['user_id'] ?? null,
-                ],
-                'reason' => !$plan ? 'missing_plan' : 'missing_user',
-            ]);
-
-            return;
+        foreach (self::RETIRED_SUBSCRIPTION_PREFIXES as $prefix) {
+            if (str_starts_with($type, $prefix)) {
+                return true;
+            }
         }
 
-        $this->subscriptions->applySubscription($userId, $plan);
+        return false;
+    }
+
+    /**
+     * A Stripe subscription/invoice/customer-subscription event still arrived.
+     *
+     * DECISION (2026-12): plans are sold only through JVZoo. Apply NOTHING,
+     * log a warning, record the event in payment_unfulfilled_events (which
+     * alerts OPS_ALERT_EMAIL) and let the webhook return 200. Ids only - no
+     * card data.
+     */
+    private function recordRetiredSubscription($event, string $eventId, $session): void
+    {
+        $type = (string) ($event->type ?? '');
+        $metadata = is_object($session) && isset($session->metadata) ? $session->metadata : [];
+
+        $ids = [
+            'event_type' => $type,
+            'session_id' => $session->id ?? null,
+            'customer_id' => $session->customer ?? null,
+            'subscription_id' => $session->subscription ?? null,
+            'plan_id' => $metadata['plan_id'] ?? null,
+            'user_id' => $metadata['user_id'] ?? null,
+        ];
+
+        Log::warning('Stripe webhook: subscription event ignored (Stripe = top-ups only).', array_merge([
+            'event_id' => $eventId,
+        ], $ids));
+
+        $this->unfulfilled->record('stripe', $eventId, 'subscription', [
+            'event_type' => $type,
+            'reference' => (string) ($session->id ?? ''),
+            'metadata' => $ids,
+            'reason' => 'stripe_subscriptions_retired',
+        ]);
     }
 }

@@ -22,18 +22,12 @@ return [
 
     'cancel_url' => env('STRIPE_CANCEL_URL', '/credits'),
 
-    // Subscription checkout redirects. Default to the plans page.
-    'success_url_subscription' => env('STRIPE_SUCCESS_URL_SUBSCRIPTION', '/plans'),
-
-    'cancel_url_subscription' => env('STRIPE_CANCEL_URL_SUBSCRIPTION', '/plans'),
+    // NOTE (2026-12): Stripe subscriptions are retired (plans are JVZoo only).
+    // The *_subscription redirect keys were removed; see docs/DECISIONS.md.
 
     // Optional absolute overrides; when empty the base_url + path is used.
     'success_url_absolute' => env('STRIPE_SUCCESS_URL_ABSOLUTE'),
 
     'cancel_url_absolute' => env('STRIPE_CANCEL_URL_ABSOLUTE'),
-
-    'success_url_absolute_subscription' => env('STRIPE_SUCCESS_URL_ABSOLUTE_SUBSCRIPTION'),
-
-    'cancel_url_absolute_subscription' => env('STRIPE_CANCEL_URL_ABSOLUTE_SUBSCRIPTION'),
 
 ];

@@ -148,9 +148,13 @@ class PlanFeatureTest extends TestCase
     {
         $user = $this->makeUser();
 
+        // Stripe must never be touched by this endpoint.
+        $this->app->instance(\Stripe\StripeClient::class, \Mockery::mock(\Stripe\StripeClient::class));
+
         $this->putJson('/api/user/subscription', ['plan' => 'enterprise'], $this->authHeaders($user))
             ->assertStatus(403)
-            ->assertJsonPath('code', 'plan_change_not_allowed');
+            ->assertJsonPath('message', 'Plan changes are handled through JVZoo')
+            ->assertJsonPath('code', 'plan_changes_via_jvzoo');
 
         $user->refresh();
         $this->assertSame(
@@ -161,63 +165,23 @@ class PlanFeatureTest extends TestCase
         $this->assertSame(5, $user->reveal_monthly_credits);
     }
 
-    public function test_subscription_switch_sets_plan_and_resets_wallets(): void
+    public function test_admin_plan_change_is_refused_too(): void
     {
         $user = $this->makeUser(true);
+
+        $this->app->instance(\Stripe\StripeClient::class, \Mockery::mock(\Stripe\StripeClient::class));
 
         $this->putJson('/api/user/subscription', ['plan' => 'pro'], $this->authHeaders($user))
-            ->assertOk();
-
-        $user->refresh();
-        $pro = SubscriptionPlan::where('slug', 'pro')->first();
-        $this->assertSame($pro->id, $user->subscription_plan_id);
-        $this->assertSame(1000, $user->reveal_monthly_credits);
-        $this->assertSame(1000, $user->ai_gen_monthly_credits);
-    }
-
-    public function test_subscription_rejects_old_plan_slugs(): void
-    {
-        $user = $this->makeUser(true);
-
-        $this->putJson('/api/user/subscription', ['plan' => 'free'], $this->authHeaders($user))
-            ->assertStatus(422);
-
-        $this->putJson('/api/user/subscription', ['plan' => 'business'], $this->authHeaders($user))
-            ->assertStatus(422);
-    }
-
-    public function test_plan_requiring_gateway_is_not_applied_and_marks_payment_required(): void
-    {
-        $plan = SubscriptionPlan::where('slug', 'enterprise')->first();
-        $plan->update(['payment_gateway_required' => true]);
-
-        $user = $this->makeUser(true);
-
-        $this->putJson('/api/user/subscription', ['plan' => 'enterprise'], $this->authHeaders($user))
-            ->assertOk()
-            ->assertJsonPath('payment_required', true);
+            ->assertStatus(403)
+            ->assertJsonPath('message', 'Plan changes are handled through JVZoo')
+            ->assertJsonPath('code', 'plan_changes_via_jvzoo');
 
         $user->refresh();
         $this->assertSame(
             SubscriptionPlan::where('slug', 'starter')->value('id'),
             $user->subscription_plan_id,
-            'Plan must NOT be applied when payment_gateway_required is true.'
+            'Even an admin cannot switch plans in-app: plans are JVZoo only.'
         );
-        $this->assertSame(5, $user->reveal_monthly_credits, 'Credits must stay unchanged.');
-    }
-
-    public function test_plan_not_requiring_gateway_is_applied_immediately(): void
-    {
-        $user = $this->makeUser(true);
-
-        $this->putJson('/api/user/subscription', ['plan' => 'enterprise'], $this->authHeaders($user))
-            ->assertOk()
-            ->assertJsonPath('payment_required', false);
-
-        $user->refresh();
-        $enterprise = SubscriptionPlan::where('slug', 'enterprise')->first();
-        $this->assertSame($enterprise->id, $user->subscription_plan_id);
-        $this->assertSame(5000, $user->reveal_monthly_credits);
-        $this->assertSame(1000, $user->ai_gen_monthly_credits);
+        $this->assertSame(5, $user->reveal_monthly_credits);
     }
 }

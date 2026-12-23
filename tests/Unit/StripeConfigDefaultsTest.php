@@ -12,15 +12,17 @@ class StripeConfigDefaultsTest extends TestCase
 
         $this->assertSame('/credits', $config['success_url']);
         $this->assertSame('/credits', $config['cancel_url']);
-        $this->assertSame('/plans', $config['success_url_subscription']);
-        $this->assertSame('/plans', $config['cancel_url_subscription']);
 
-        // Absolute override keys referenced by TopUpService / SubscriptionService.
+        // Stripe subscriptions are retired (plans are JVZoo only): the
+        // *_subscription redirect keys must not come back.
+        $this->assertArrayNotHasKey('success_url_subscription', $config);
+        $this->assertArrayNotHasKey('cancel_url_subscription', $config);
+        $this->assertArrayNotHasKey('success_url_absolute_subscription', $config);
+        $this->assertArrayNotHasKey('cancel_url_absolute_subscription', $config);
+
+        // Absolute override keys referenced by TopUpService.
         $this->assertArrayHasKey('success_url_absolute', $config);
         $this->assertArrayHasKey('cancel_url_absolute', $config);
-        // M-A: subscription checkout must use its own absolute overrides, not the top-up ones.
-        $this->assertArrayHasKey('success_url_absolute_subscription', $config);
-        $this->assertArrayHasKey('cancel_url_absolute_subscription', $config);
 
         $this->assertNotEmpty($config['base_url']);
     }

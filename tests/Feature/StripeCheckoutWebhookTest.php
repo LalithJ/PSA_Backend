@@ -5,7 +5,6 @@ namespace Tests\Feature;
 use App\Models\SubscriptionPlan;
 use App\Models\TopupPackage;
 use App\Models\User;
-use App\Services\SubscriptionService;
 use App\Services\TopUpService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Config;
@@ -163,8 +162,6 @@ class StripeCheckoutWebhookTest extends TestCase
         Config::set('stripe.base_url', 'http://localhost:5173');
         Config::set('stripe.success_url', '/credits');
         Config::set('stripe.cancel_url', '/credits');
-        Config::set('stripe.success_url_subscription', '/plans');
-        Config::set('stripe.cancel_url_subscription', '/plans');
     }
 
     private function makeUser(): User
@@ -261,58 +258,10 @@ class StripeCheckoutWebhookTest extends TestCase
         $this->assertDatabaseCount('credit_transactions', 0);
     }
 
-    // ---- Checkout creation: subscription ----------------------------------
-
-    public function test_subscription_gateway_plan_creates_monthly_checkout(): void
-    {
-        $user = $this->makeUser();
-        $starter = SubscriptionPlan::where('slug', 'starter')->first();
-
-        $fake = $this->fakeStripeClient();
-        $service = new SubscriptionService($fake['client']);
-
-        $result = $service->subscribe($user, $starter, 'monthly');
-
-        $this->assertFalse($result['applied']);
-        $this->assertTrue($result['payment_required']);
-        $this->assertSame('https://checkout.stripe.com/c/pay/test_123', $result['stripe_checkout_url']);
-
-        $params = $fake['captured'][0];
-        $this->assertSame('subscription', $params['mode']);
-        $this->assertSame('price_start_m', $params['line_items'][0]['price']);
-        $this->assertSame((string) $user->id, $params['metadata']['user_id']);
-        $this->assertSame((string) $starter->id, $params['metadata']['plan_id']);
-        $this->assertSame('monthly', $params['metadata']['billing']);
-        $this->assertStringContainsString('/plans', $params['success_url']);
-    }
+    // ---- Checkout creation: top-up (Stripe = top-ups only) ------------------
 
     /**
-     * M-A: subscription checkout must honour the *_subscription absolute
-     * overrides and must NOT be hijacked by the top-up absolute overrides.
-     */
-    public function test_subscription_checkout_uses_subscription_absolute_overrides_only(): void
-    {
-        $user = $this->makeUser();
-        $starter = SubscriptionPlan::where('slug', 'starter')->first();
-
-        Config::set('stripe.success_url_absolute', 'https://topup.example.com/success');
-        Config::set('stripe.cancel_url_absolute', 'https://topup.example.com/cancel');
-        Config::set('stripe.success_url_absolute_subscription', 'https://subs.example.com/success');
-        Config::set('stripe.cancel_url_absolute_subscription', 'https://subs.example.com/cancel');
-
-        $fake = $this->fakeStripeClient();
-        $service = new SubscriptionService($fake['client']);
-
-        $service->subscribe($user, $starter, 'monthly');
-
-        $params = $fake['captured'][0];
-        $this->assertSame('https://subs.example.com/success', $params['success_url']);
-        $this->assertSame('https://subs.example.com/cancel', $params['cancel_url']);
-    }
-
-    /**
-     * The reverse guard: top-up checkout keeps using the top-up overrides and
-     * is not affected by the subscription ones.
+     * The top-up checkout keeps using the top-up overrides.
      */
     public function test_topup_checkout_uses_topup_absolute_overrides_only(): void
     {
@@ -329,8 +278,6 @@ class StripeCheckoutWebhookTest extends TestCase
 
         Config::set('stripe.success_url_absolute', 'https://topup.example.com/success');
         Config::set('stripe.cancel_url_absolute', 'https://topup.example.com/cancel');
-        Config::set('stripe.success_url_absolute_subscription', 'https://subs.example.com/success');
-        Config::set('stripe.cancel_url_absolute_subscription', 'https://subs.example.com/cancel');
 
         $fake = $this->fakeStripeClient();
         $service = new TopUpService($fake['client']);
@@ -340,21 +287,6 @@ class StripeCheckoutWebhookTest extends TestCase
         $params = $fake['captured'][0];
         $this->assertSame('https://topup.example.com/success', $params['success_url']);
         $this->assertSame('https://topup.example.com/cancel', $params['cancel_url']);
-    }
-
-    public function test_subscription_gateway_plan_uses_annual_price_when_requested(): void
-    {
-        $user = $this->makeUser();
-        $starter = SubscriptionPlan::where('slug', 'starter')->first();
-
-        $fake = $this->fakeStripeClient();
-        $service = new SubscriptionService($fake['client']);
-
-        $service->subscribe($user, $starter, 'annual');
-
-        $params = $fake['captured'][0];
-        $this->assertSame('price_start_a', $params['line_items'][0]['price']);
-        $this->assertSame('annual', $params['metadata']['billing']);
     }
 
     // ---- Webhook: top-up fulfillment --------------------------------------
@@ -772,10 +704,12 @@ class StripeCheckoutWebhookTest extends TestCase
         $this->assertDatabaseHas('credit_transactions', ['reference_id' => 'cs_replay_user']);
     }
 
-    public function test_webhook_subscription_completed_assigns_plan(): void
+    public function test_webhook_subscription_checkout_event_applies_no_plan_and_is_dead_lettered(): void
     {
         $user = $this->makeUser();
         $starter = SubscriptionPlan::where('slug', 'starter')->first();
+        $planBefore = $user->subscription_plan_id;
+        $creditsBefore = $user->reveal_monthly_credits;
 
         $event = [
             'id' => 'evt_test_2',
@@ -786,6 +720,7 @@ class StripeCheckoutWebhookTest extends TestCase
                     'id' => 'cs_test_456',
                     'object' => 'checkout.session',
                     'payment_status' => 'paid',
+                    'mode' => 'subscription',
                     'metadata' => [
                         'user_id' => (string) $user->id,
                         'plan_id' => (string) $starter->id,
@@ -795,66 +730,35 @@ class StripeCheckoutWebhookTest extends TestCase
         ];
 
         $signed = $this->signedPayload($event);
-        $payload = $signed['payload'];
-        $header = $signed['header'];
-
-        $this->postRaw('/api/stripe/webhook', $payload, $header)->assertOk();
-
-        $user->refresh();
-        $this->assertSame($starter->id, $user->subscription_plan_id);
-        $this->assertSame(300, $user->reveal_monthly_credits);
-        $this->assertSame(300, $user->ai_gen_monthly_credits);
-    }
-
-    public function test_webhook_subscription_with_missing_plan_is_dead_lettered(): void
-    {
-        $user = $this->makeUser();
-
-        $event = [
-            'id' => 'evt_test_sub_missing_plan',
-            'object' => 'event',
-            'type' => 'checkout.session.completed',
-            'data' => [
-                'object' => [
-                    'id' => 'cs_test_sub_missing_plan',
-                    'object' => 'checkout.session',
-                    'payment_status' => 'paid',
-                    'metadata' => [
-                        'user_id' => (string) $user->id,
-                        'plan_id' => '999999',
-                    ],
-                ],
-            ],
-        ];
-
-        $signed = $this->signedPayload($event);
         $this->postRaw('/api/stripe/webhook', $signed['payload'], $signed['header'])->assertOk();
 
+        $user->refresh();
+        $this->assertSame($planBefore, $user->subscription_plan_id, 'no plan may be applied from Stripe');
+        $this->assertSame($creditsBefore, $user->reveal_monthly_credits);
         $this->assertDatabaseHas('payment_unfulfilled_events', [
             'provider' => 'stripe',
-            'event_id' => 'evt_test_sub_missing_plan',
+            'event_id' => 'evt_test_2',
             'event_kind' => 'subscription',
-            'reason' => 'missing_plan',
+            'reason' => 'stripe_subscriptions_retired',
             'status' => 'pending',
         ]);
     }
 
-    public function test_webhook_subscription_with_missing_user_is_dead_lettered(): void
+    public function test_webhook_customer_subscription_event_applies_no_plan_and_is_dead_lettered(): void
     {
-        $starter = SubscriptionPlan::where('slug', 'starter')->first();
+        $user = $this->makeUser();
+        $planBefore = $user->subscription_plan_id;
 
         $event = [
-            'id' => 'evt_test_sub_missing_user',
+            'id' => 'evt_test_sub_updated',
             'object' => 'event',
-            'type' => 'checkout.session.completed',
+            'type' => 'customer.subscription.updated',
             'data' => [
                 'object' => [
-                    'id' => 'cs_test_sub_missing_user',
-                    'object' => 'checkout.session',
-                    'payment_status' => 'paid',
-                    'metadata' => [
-                        'plan_id' => (string) $starter->id,
-                    ],
+                    'id' => 'sub_test_1',
+                    'object' => 'subscription',
+                    'customer' => 'cus_test_1',
+                    'status' => 'active',
                 ],
             ],
         ];
@@ -862,12 +766,39 @@ class StripeCheckoutWebhookTest extends TestCase
         $signed = $this->signedPayload($event);
         $this->postRaw('/api/stripe/webhook', $signed['payload'], $signed['header'])->assertOk();
 
+        $user->refresh();
+        $this->assertSame($planBefore, $user->subscription_plan_id, 'no plan may be applied from Stripe');
         $this->assertDatabaseHas('payment_unfulfilled_events', [
             'provider' => 'stripe',
-            'event_id' => 'evt_test_sub_missing_user',
+            'event_id' => 'evt_test_sub_updated',
             'event_kind' => 'subscription',
-            'reason' => 'missing_user',
+            'reason' => 'stripe_subscriptions_retired',
         ]);
+    }
+
+    public function test_no_code_references_the_removed_stripe_subscription_methods(): void
+    {
+        $files = new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator(base_path('app')));
+        $found = [];
+
+        foreach ($files as $file) {
+            if ($file->isFile() && $file->getExtension() === 'php') {
+                $code = file_get_contents($file->getPathname());
+                foreach (['fulfilSubscription', 'subscriptions->subscribe(', 'SubscriptionService::subscribe', 'success_url_subscription', 'cancel_url_subscription', 'success_url_absolute_subscription', 'cancel_url_absolute_subscription'] as $needle) {
+                    if (str_contains($code, $needle)) {
+                        $found[] = $file->getPathname() . ' -> ' . $needle;
+                    }
+                }
+            }
+        }
+
+        $this->assertSame([], $found, 'live code still references removed Stripe subscription methods');
+
+        // SubscriptionService no longer has the Stripe checkout entry points.
+        $service = file_get_contents(base_path('app/Services/SubscriptionService.php'));
+        $this->assertStringNotContainsString('function subscribe(', $service);
+        $this->assertStringNotContainsString('function createPayment(', $service);
+        $this->assertStringNotContainsString('Cashier', $service);
     }
 
     public function test_webhook_invalid_signature_returns_400(): void
@@ -1148,7 +1079,6 @@ class StripeCheckoutWebhookTest extends TestCase
         $this->app->bind(\App\Http\Controllers\Api\StripeWebhookController::class, function () use ($client) {
             return new \App\Http\Controllers\Api\StripeWebhookController(
                 app(\App\Services\TopUpService::class),
-                app(\App\Services\SubscriptionService::class),
                 app(\App\Services\Payments\UnfulfilledPayments::class),
                 $client,
             );

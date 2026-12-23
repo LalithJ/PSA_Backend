@@ -9,14 +9,9 @@ use Illuminate\Support\Facades\Hash;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 use App\Models\SubscriptionPlan;
-use App\Services\SubscriptionService;
 
 class UserController extends Controller
 {
-    public function __construct(private SubscriptionService $subscriptions)
-    {
-    }
-
     public function updateProfile(Request $request): JsonResponse
     {
         $user = $request->user();
@@ -106,48 +101,13 @@ class UserController extends Controller
 
     public function updateSubscription(Request $request): JsonResponse
     {
-        $data = $request->validate([
-            // Validate against the DB catalog instead of a hardcoded slug list.
-            'plan' => ['required', 'string', Rule::exists('subscription_plans', 'slug')->where('is_active', true)],
-            'billing' => 'sometimes|in:monthly,annual',
-        ]);
-
-        // Find the actual Plan ID from your subscription_plans table
-        $planRecord = SubscriptionPlan::where('slug', $data['plan'])->firstOrFail();
-
-        $user = $request->user();
-
-        // Plan changes come from the JVZoo IPN. Without a payment flag every
-        // plan applied instantly, i.e. any user could switch to Enterprise for
-        // free — only ADMIN_EMAILS may still use this endpoint.
-        if (! $user->isAdmin()) {
-            return response()->json([
-                'message' => 'Plan changes are handled at checkout.',
-                'code' => 'plan_change_not_allowed',
-            ], 403);
-        }
-
-        $billing = $data['billing'] ?? 'monthly';
-
-        $result = $this->subscriptions->subscribe($user, $planRecord, $billing);
-
-        // A plan that requires a real payment gateway is NOT applied yet — the
-        // user keeps their current plan until payment is confirmed. Preserve the
-        // existing 200 / { message, data: current-user } contract.
-        if ($result['payment_required']) {
-            return response()->json([
-                'message' => $result['message'] ?? 'This plan requires a payment gateway and was not applied.',
-                'payment_required' => true,
-                'payment_configured' => $result['payment_configured'] ?? false,
-                'stripe_checkout_url' => $result['stripe_checkout_url'],
-                'data' => $user->load(['profile', 'plan']),
-            ]);
-        }
-
+        // DECISION (2026-12): main plans/subscriptions are sold ONLY through
+        // JVZoo (JVZIPN). There is no in-app plan change any more - not for a
+        // normal user and not for an admin - and Stripe is never called.
+        // Stripe is used for top-up packages only. See docs/DECISIONS.md.
         return response()->json([
-            'message' => 'Subscription updated successfully',
-            'payment_required' => false,
-            'data' => $result['user'],
-        ]);
+            'message' => 'Plan changes are handled through JVZoo',
+            'code' => 'plan_changes_via_jvzoo',
+        ], 403);
     }
 }

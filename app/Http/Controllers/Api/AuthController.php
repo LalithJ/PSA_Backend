@@ -45,9 +45,9 @@ class AuthController extends Controller
         }
 
         // Assign the Starter plan to the new account. Initial account creation is
-        // NOT a subscription purchase (that path is SubscriptionService::subscribe
-        // + the payment_gateway_required flag). A fresh account's default plan
-        // disposition is intentional regardless of that flag, so we assign directly.
+        // NOT a subscription purchase (plans are sold only through JVZoo; there is
+        // no in-app plan checkout). A fresh account's default plan disposition is
+        // intentional, so we assign directly.
         $user = DB::transaction(function () use ($data, $starter) {
             $user = User::create([
                 'first_name' => $data['first_name'],
