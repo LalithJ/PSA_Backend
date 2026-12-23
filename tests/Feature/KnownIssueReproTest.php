@@ -686,7 +686,7 @@ class KnownIssueReproTest extends TestCase
         $this->assertSame(1, CreditHold::where('status', 'held')->count(), 'first hold left held');
     }
 
-    public function test_D_scheduled_commands_use_the_default_1440_minute_overlap_lock(): void
+    public function test_D_scheduled_commands_use_a_10_minute_overlap_lock(): void
     {
         $this->artisan('schedule:list');
 
@@ -696,9 +696,8 @@ class KnownIssueReproTest extends TestCase
             $event = collect($events)->first(fn ($e) => str_contains((string) $e->command, $needle));
 
             $this->assertNotNull($event, "no scheduled event for {$needle}");
-            // FINDING: withoutOverlapping() with no argument => a crashed run
-            // blocks the command for 24h (1440 minutes).
-            $this->assertSame(1440, $event->expiresAt, "{$needle} overlap lock expiry");
+            // Fixed: a crashed run blocks the command for 10 minutes, not 24h.
+            $this->assertSame(10, $event->expiresAt, "{$needle} overlap lock expiry");
         }
     }
 

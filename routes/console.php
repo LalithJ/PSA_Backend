@@ -19,7 +19,7 @@ Artisan::command('inspire', function () {
 if (file_exists(base_path('app/Models/SearchJob.php'))) {
     Schedule::command('search-jobs:run')
         ->everyMinute()
-        ->withoutOverlapping()
+        ->withoutOverlapping(10)
     ;
 }
 
@@ -32,5 +32,6 @@ Schedule::command('exports:prune')->daily();
 // campaigns); the SPA finalize call remains the fast path.
 Schedule::command('email-scraper:reconcile')
     ->everyMinute()
-    ->withoutOverlapping()
+    ->withoutOverlapping(10)
 ;
+
