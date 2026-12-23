@@ -1195,4 +1195,92 @@ class JvzooIpnTest extends TestCase
         $this->assertStringStartsWith('http', $url);
         $this->assertStringEndsWith('/set-password', $url);
     }
+
+    // ---- two concurrent BILLs must stack the renewal period -------------------
+
+    /**
+     * Run JvzooIpnProcessor::process() for several payloads in separate PHP
+     * processes that start at the same instant (real DB concurrency).
+     */
+    private function spawnBillProcesses(array $specs): array
+    {
+        $path = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'psb_child_bill.php';
+        $base = var_export(base_path(), true);
+
+        $code = <<<PHP
+<?php
+require {$base} . '/vendor/autoload.php';
+\$app = require {$base} . '/bootstrap/app.php';
+\$app->make(Illuminate\\Contracts\\Console\\Kernel::class)->bootstrap();
+[, \$payload, \$key, \$startAt, \$productsJson] = array_pad(\$argv, 5, '');
+if (\$productsJson !== '') { config(['jvzoo.products' => json_decode(\$productsJson, true)]); }
+\$w = ((float) \$startAt) - microtime(true);
+if (\$w > 0) { usleep((int) (\$w * 1_000_000)); }
+try {
+    echo json_encode(['status' => app(App\\Services\\Jvzoo\\JvzooIpnProcessor::class)->process(json_decode(\$payload, true), \$key)]);
+} catch (Throwable \$e) {
+    echo json_encode(['error' => get_class(\$e) . ': ' . \$e->getMessage()]);
 }
+PHP;
+
+        file_put_contents($path, $code);
+
+        $startAt = microtime(true) + 1.5;
+
+        $env = array_merge(getenv(), [
+            'APP_ENV' => 'testing',
+            'DB_CONNECTION' => 'mysql',
+            'DB_DATABASE' => 'people_search_gui_test',
+            'CACHE_STORE' => 'array',
+            'SESSION_DRIVER' => 'array',
+            'QUEUE_CONNECTION' => 'sync',
+            'MAIL_MAILER' => 'array',
+        ]);
+
+        $procs = [];
+        $pipes = [];
+
+        foreach ($specs as $i => $spec) {
+            $cmd = [PHP_BINARY, $path, json_encode($spec['payload']), $spec['key'], (string) $startAt, json_encode(config('jvzoo.products'))];
+            $procs[$i] = proc_open($cmd, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes[$i], base_path(), $env);
+        }
+
+        $out = [];
+        foreach ($procs as $i => $proc) {
+            $stdout = stream_get_contents($pipes[$i][1]);
+            $stderr = stream_get_contents($pipes[$i][2]);
+            fclose($pipes[$i][1]);
+            fclose($pipes[$i][2]);
+            proc_close($proc);
+            $out[$i] = json_decode(trim((string) $stdout), true) ?? ['status' => 0, 'raw' => $stdout, 'stderr' => $stderr];
+        }
+
+        return $out;
+    }
+
+    public function test_two_concurrent_bills_stack_the_renewal_period(): void
+    {
+        $this->postIpn($this->payload())->assertOk();
+        $user = User::where('email', 'jane@example.com')->firstOrFail();
+        $before = $user->subscription_expires_at->copy();
+
+        $results = $this->spawnBillProcesses([
+            ['payload' => $this->payload(['ctransaction' => 'BILL', 'ctranstime' => '1700600000']), 'key' => 'bill-a'],
+            ['payload' => $this->payload(['ctransaction' => 'BILL', 'ctranstime' => '1700600001']), 'key' => 'bill-b'],
+        ]);
+
+        $this->assertArrayNotHasKey('error', $results[0], json_encode($results[0]));
+        $this->assertArrayNotHasKey('error', $results[1], json_encode($results[1]));
+        $this->assertSame('processed', $results[0]['status']);
+        $this->assertSame('processed', $results[1]['status']);
+
+        $expected = $before->copy()->addDays(60);
+        $actual = $user->fresh()->subscription_expires_at;
+
+        $this->assertTrue(
+            $actual->between($expected->copy()->subMinute(), $expected->copy()->addMinute()),
+            'two concurrent BILLs must each add 30 days (expected ' . $expected . ', got ' . $actual . ')',
+        );
+    }
+}
+

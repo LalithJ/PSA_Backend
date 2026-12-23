@@ -281,11 +281,7 @@ class JvzooIpnProcessor
             return 'ignored';
         }
 
-        $base = $user->subscription_expires_at && $user->subscription_expires_at->isFuture()
-            ? $user->subscription_expires_at
-            : now();
-
-        return DB::transaction(function () use ($user, $payload, $plan, $renewalDays, $eventKey, $base) {
+        return DB::transaction(function () use ($user, $payload, $plan, $renewalDays, $eventKey) {
             $fresh = User::whereKey($user->id)->lockForUpdate()->first();
 
             if (! $fresh) {
@@ -298,6 +294,13 @@ class JvzooIpnProcessor
             if ($fresh->jvzoo_bill_event_key !== null && $fresh->jvzoo_bill_event_key === $eventKey) {
                 return 'processed';
             }
+
+            // Extend from the expiry read UNDER the lock: two concurrent BILLs
+            // must stack (each adds renewal_days to the previous result), not
+            // both extend the same stale expiry.
+            $base = $fresh->subscription_expires_at && $fresh->subscription_expires_at->isFuture()
+                ? $fresh->subscription_expires_at
+                : now();
 
             $fresh->update([
                 'subscription_plan_id' => $plan->id,
