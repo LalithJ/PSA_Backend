@@ -123,7 +123,7 @@ class PromotedDataImporterTest extends TestCase
         $this->assertDatabaseHas('experience', ['id' => 'exp-1', 'start_date' => '2020-01-01']);
     }
 
-    public function test_batch_with_a_duplicate_linkedin_record_imports_the_two_good_ones(): void
+    public function test_batch_with_a_duplicate_linkedin_record_counts_the_existing_person_as_present(): void
     {
         Person::create([
             'id' => 'existing-1', 'first_name' => 'Old', 'last_name' => 'Person',
@@ -137,12 +137,26 @@ class PromotedDataImporterTest extends TestCase
             ['promoted_data' => ['people' => ['id' => 'p-b', 'first_name' => 'Bob', 'last_name' => 'B']]],
         ]);
 
-        $this->assertSame(2, $imported, 'the duplicate-linkedin record is skipped, the two good ones imported');
+        $this->assertSame(3, $imported, 'existing person counts as present; two new ones imported');
         $this->assertDatabaseHas('people', ['id' => 'p-a']);
         $this->assertDatabaseHas('people', ['id' => 'p-b']);
         $this->assertDatabaseMissing('people', ['id' => 'new-dup']);
         $this->assertSame(3, Person::count());
         $this->assertSame('Old', Person::find('existing-1')->first_name, 'existing row is not clobbered');
+    }
+
+    public function test_a_batch_of_only_existing_people_still_counts_as_present(): void
+    {
+        Person::create(['id' => 'existing-a', 'first_name' => 'A', 'last_name' => 'A', 'linkedin_url' => 'https://linkedin.com/in/a']);
+        Person::create(['id' => 'existing-b', 'first_name' => 'B', 'last_name' => 'B', 'linkedin_url' => 'https://linkedin.com/in/b']);
+
+        $imported = (new PromotedDataImporter())->importResults([
+            ['promoted_data' => ['people' => ['id' => 'new-a', 'first_name' => 'A', 'last_name' => 'A', 'linkedin_url' => 'https://linkedin.com/in/a']]],
+            ['promoted_data' => ['people' => ['id' => 'new-b', 'first_name' => 'B', 'last_name' => 'B', 'linkedin_url' => 'https://linkedin.com/in/b']]],
+        ]);
+
+        $this->assertSame(2, $imported, 'every record is an existing person -> present, not 0');
+        $this->assertSame(2, Person::count());
     }
 
     public function test_records_missing_required_name_fields_are_skipped(): void

@@ -91,10 +91,12 @@ class PromotedDataImporter
     /**
      * Import a full /results array (list of records, each with promoted_data).
      *
-     * Each record runs in its own savepoint so one bad record (duplicate
-     * linkedin_url, constraint error, ...) cannot abort the rest of the batch.
+     * Each record runs in its own savepoint so one bad record (constraint
+     * error, ...) cannot abort the rest of the batch. The count includes records
+     * whose person already exists (matched by id or linkedin_url): a batch of
+     * already-known people is NOT "no results".
      *
-     * @return int  number of people successfully imported
+     * @return int  number of records whose person is present (imported or existing)
      */
     public function importResults(array $records): int
     {
@@ -127,12 +129,13 @@ class PromotedDataImporter
 
         // Resolve an existing person by linkedin_url (UNIQUE) before inserting:
         // a different id for the same profile would violate the index, so the
-        // record is skipped (no duplicate, no clobbering of the existing row).
+        // record is skipped (no duplicate, no clobbering of the existing row) but
+        // counts as PRESENT - the person is in the DB, so the batch is not empty.
         $linkedin = isset($data['linkedin_url']) ? trim((string) $data['linkedin_url']) : '';
         if ($linkedin !== '') {
             $existingByUrl = Person::query()->where('linkedin_url', $linkedin)->first();
             if ($existingByUrl && (string) $existingByUrl->id !== (string) $id) {
-                return false;
+                return true;
             }
         }
 

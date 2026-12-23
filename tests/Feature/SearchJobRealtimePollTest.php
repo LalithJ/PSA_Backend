@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Models\SearchJob;
 use App\Models\SearchProviderAttempt;
+use App\Models\Person;
 use App\Models\User;
 use App\Services\PromotedDataImporter;
 use App\Services\SearchJobs\SearchJobRunner;
@@ -52,6 +53,7 @@ class SearchJobRealtimePollTest extends TestCase
             'search_job_subscribers',
             'search_provider_attempts',
             'search_jobs',
+            'people',
             'users',
             'subscription_plans',
         ] as $t) {
@@ -142,6 +144,16 @@ class SearchJobRealtimePollTest extends TestCase
             $t->char('search_job_uuid', 36);
             $t->unsignedBigInteger('user_id');
             $t->unique(['search_job_uuid', 'user_id']);
+            $t->timestamps();
+        });
+
+        Schema::create('people', function ($t) {
+            $t->string('id')->primary();
+            $t->string('first_name')->nullable();
+            $t->string('last_name')->nullable();
+            $t->text('email')->nullable();
+            $t->string('phone')->nullable();
+            $t->string('linkedin_url')->nullable();
             $t->timestamps();
         });
     }
@@ -654,6 +666,32 @@ class SearchJobRealtimePollTest extends TestCase
         // --limit=0 must clamp to 1 (not process zero jobs).
         $this->artisan('search-jobs:run', ['--limit' => 0])->assertExitCode(0);
         $this->assertCount(1, $calls->getArrayCopy());
+    }
+
+    public function test_batch_of_only_existing_people_finishes_succeeded_not_no_results(): void
+    {
+        $user = $this->user();
+        $job = $this->makeJob($user, SearchJob::STATUS_RUNNING, 40);
+
+        Person::create(['id' => 'existing-a', 'first_name' => 'A', 'last_name' => 'A', 'linkedin_url' => 'https://linkedin.com/in/a']);
+        Person::create(['id' => 'existing-b', 'first_name' => 'B', 'last_name' => 'B', 'linkedin_url' => 'https://linkedin.com/in/b']);
+
+        $provider = $this->fakeProvider([
+            'status' => ['state' => 'completed', 'progress' => 100],
+            'results' => [
+                ['promoted_data' => ['people' => ['id' => 'new-a', 'first_name' => 'A', 'last_name' => 'A', 'linkedin_url' => 'https://linkedin.com/in/a']]],
+                ['promoted_data' => ['people' => ['id' => 'new-b', 'first_name' => 'B', 'last_name' => 'B', 'linkedin_url' => 'https://linkedin.com/in/b']]],
+            ],
+        ]);
+
+        $out = (new SearchJobRunner($provider, new PromotedDataImporter()))->runJob($job->uuid);
+
+        $fresh = SearchJob::query()->where('uuid', $job->uuid)->firstOrFail();
+        $this->assertSame(SearchJob::STATUS_SUCCEEDED, $fresh->status, 'existing people count as present, never no_results');
+        $this->assertSame(2, (int) $fresh->result_count);
+        $this->assertNull($fresh->active_fingerprint);
+        $this->assertSame(2, Person::count(), 'no duplicate people rows');
+        $this->assertSame(SearchJob::STATUS_SUCCEEDED, $out['status']);
     }
 
     public function test_importer_failure_is_counted_and_fails_terminally_after_the_limit(): void
