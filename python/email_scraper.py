@@ -125,14 +125,41 @@ def fetch_emails_from_anysite(linkedin_url):
     return None
 
 
+def claim_next_job(cursor, connection, limit=10):
+    """Atomically claim one pending job.
+
+    SELECT is only a candidate list. The claim is the conditional UPDATE
+    (status='pending' -> 'processing'); only the worker whose UPDATE reports
+    rowcount == 1 proceeds, so N workers never run the same job.
+    """
+    cursor.execute(
+        "SELECT id, job_uuid, match_type, search_params FROM email_scraper_jobs "
+        "WHERE status = 'pending' ORDER BY id ASC LIMIT %s",
+        (limit,),
+    )
+    candidates = cursor.fetchall()
+
+    for candidate in candidates:
+        cursor.execute(
+            "UPDATE email_scraper_jobs SET status = 'processing', progress = 50, "
+            "started_at = NOW(), updated_at = NOW() "
+            "WHERE id = %s AND status = 'pending'",
+            (candidate["id"],),
+        )
+        connection.commit()
+        if cursor.rowcount == 1:
+            return candidate
+
+    return None
+
+
 def process_pending_jobs():
     """Polls database and processes using LinkedIn URL for high accuracy."""
     try:
         connection = get_db_connection()
         cursor = connection.cursor(dictionary=True)
 
-        cursor.execute("SELECT * FROM email_scraper_jobs WHERE status = 'pending' ORDER BY id ASC LIMIT 1")
-        job = cursor.fetchone()
+        job = claim_next_job(cursor, connection)
 
         if not job:
             cursor.close()
@@ -164,9 +191,7 @@ def process_pending_jobs():
             connection.close()
             return
 
-        # 3. Process Job
-        cursor.execute("UPDATE email_scraper_jobs SET status = 'processing', progress = 50 WHERE id = %s", (job_id,))
-        connection.commit()
+        # 3. The job is already claimed (`processing`) by claim_next_job.
 
         # 4. Call the provider (Prospeo is disabled; Anysite only).
         provider_error = None

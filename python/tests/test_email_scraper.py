@@ -222,6 +222,37 @@ class EmailScraperTest(unittest.TestCase):
         self.assertEqual("failed", job["status"])
         self.assertIn("429", job["error_message"])
 
+    # --- item j.2: atomic claim --------------------------------------------
+
+    def test_claim_is_atomic_only_one_worker_gets_the_job(self):
+        self.db.add_job(1)
+        conn_a, conn_b = self.db.connection(), self.db.connection()
+
+        claimed_a = self.mod.claim_next_job(conn_a.cursor(), conn_a)
+        claimed_b = self.mod.claim_next_job(conn_b.cursor(), conn_b)
+
+        self.assertIsNotNone(claimed_a)
+        self.assertEqual(1, claimed_a["id"])
+        self.assertIsNone(claimed_b, 'second worker must not claim the same job')
+        self.assertEqual('processing', self.db.jobs[1]['status'])
+        self.assertEqual('NOW', self.db.jobs[1]['started_at'])
+
+    def test_claim_skips_a_job_taken_by_another_worker(self):
+        self.db.add_job(1)
+        self.db.add_job(2)
+        self.db.jobs[1]['status'] = 'processing'  # another worker already took it
+
+        conn = self.db.connection()
+        claimed = self.mod.claim_next_job(conn.cursor(), conn)
+
+        self.assertEqual(2, claimed['id'])
+        self.assertEqual('processing', self.db.jobs[1]['status'])
+        self.assertIsNone(self.db.jobs[1]['started_at'], 'the other worker\'s job must not be re-claimed')
+
+    def test_claim_returns_none_when_no_pending_jobs(self):
+        conn = self.db.connection()
+        self.assertIsNone(self.mod.claim_next_job(conn.cursor(), conn))
+
 
 if __name__ == "__main__":
     unittest.main()
