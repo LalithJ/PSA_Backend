@@ -612,6 +612,44 @@ class RevealHoldTest extends TestCase
         $this->assertSame('held', CreditHold::where('holdable_id', $freshJob->id)->value('status'));
     }
 
+    public function test_a_second_user_with_a_hold_on_the_shared_job_can_poll_progress(): void
+    {
+        $a = $this->makeUser(1);
+        $b = $this->makeUser(1);
+        $c = $this->makeUser(1);
+        $person = $this->makePerson();
+
+        $this->reveal($a, $person)->assertStatus(202);
+        \Illuminate\Support\Facades\Auth::guard('sanctum')->forgetUser();
+        $this->reveal($b, $person)->assertStatus(202);
+
+        $job = EmailScraperJob::firstOrFail();
+        $uri = "/api/emailscraper/jobs/{$job->job_uuid}/progress";
+
+        // Owner (A) -> 200.
+        $this->getJson($uri, $this->authHeaders($a))->assertOk()->assertJsonPath('success', true);
+
+        // B holds a credit on the shared job (not the owner) -> 200.
+        \Illuminate\Support\Facades\Auth::guard('sanctum')->forgetUser();
+        $this->getJson($uri, $this->authHeaders($b))->assertOk()
+            ->assertJsonPath('success', true)
+            ->assertJsonPath('status', 'pending');
+
+        // C has no hold and does not own the job -> 404.
+        \Illuminate\Support\Facades\Auth::guard('sanctum')->forgetUser();
+        $this->getJson($uri, $this->authHeaders($c))->assertStatus(404);
+
+        // "Any status": after the hold is released B can still poll.
+        EmailScraperJob::query()->update(['status' => 'failed', 'progress' => 100]);
+        $this->reconcile();
+        $this->assertSame('released', CreditHold::where('user_id', $b->id)->firstOrFail()->status);
+
+        \Illuminate\Support\Facades\Auth::guard('sanctum')->forgetUser();
+        $this->getJson($uri, $this->authHeaders($b))->assertOk()
+            ->assertJsonPath('success', true)
+            ->assertJsonPath('status', 'failed');
+    }
+
     public function test_two_users_share_one_open_job_and_each_gets_their_own_hold(): void
     {
         $a = $this->makeUser(1);
