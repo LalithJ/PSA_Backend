@@ -279,13 +279,41 @@ PHP;
         $this->assertSame(1, EmailScraperJob::count(), 'jobs=' . EmailScraperJob::count() . ' holds=' . CreditHold::count() . ' credits=' . (int) $user->fresh()->reveal_monthly_credits . ' statuses=' . json_encode($statuses) . ' bodies=' . json_encode(array_slice(array_map(fn ($r) => $r['body'] ?? $r, $results), 0, 3)));
         $this->assertSame(1, CreditHold::count());
         $this->assertSame(0, (int) $user->fresh()->reveal_monthly_credits);
-        $this->assertSame(['202' => 20], $statuses, 'every request must be 202 (already in progress)');
+        $this->assertSame(['202' => 20], $statuses, 'every request must be 202 (already in progress) statuses=' . json_encode($statuses) . ' non202=' . json_encode(array_values(array_filter($results, fn ($r) => (string) ($r['status'] ?? '?') !== '202'))));
         $this->assertArrayNotHasKey('0', $statuses, 'child process crashed: ' . json_encode($results));
 
         // These are real OS processes, not sequential calls in one PHP process.
         $pids = array_map(fn ($r) => (int) ($r['pid'] ?? 0), $results);
         $this->assertCount(20, array_unique($pids), 'expected 20 distinct child PIDs, got ' . json_encode($pids));
         $this->assertNotContains(getmypid(), $pids, 'children must not be the test process itself');
+    }
+
+    public function test_parallel_20_different_contacts_at_one_credit_yield_one_job_one_hold_and_19_forbidden(): void
+    {
+        $user = $this->user(1);
+        $token = $user->createToken('t')->plainTextToken;
+
+        $specs = [];
+        for ($i = 0; $i < 20; $i++) {
+            $person = $this->person();
+            $specs[] = ['kind' => 'http', 'uri' => "/api/people/{$person->id}/reveal", 'token' => $token, 'body' => ['type' => 'email']];
+        }
+
+        $results = $this->spawnParallel($specs);
+
+        $statuses = array_count_values(array_map(fn ($r) => (string) ($r['status'] ?? '?'), $results));
+
+        // One credit buys one hold: exactly one contact wins 202, the other 19
+        // get 403 (insufficient credits) - no extra job, no extra hold.
+        $this->assertSame(1, EmailScraperJob::count(), 'jobs=' . EmailScraperJob::count() . ' holds=' . CreditHold::count() . ' statuses=' . json_encode($statuses));
+        $this->assertSame(1, CreditHold::count());
+        $this->assertSame(0, (int) $user->fresh()->reveal_monthly_credits);
+        $this->assertSame(1, $statuses['202'] ?? 0, 'statuses=' . json_encode($statuses));
+        $this->assertSame(19, $statuses['403'] ?? 0, 'statuses=' . json_encode($statuses));
+        $this->assertArrayNotHasKey('0', $statuses, 'child process crashed: ' . json_encode($results));
+
+        $pids = array_map(fn ($r) => (int) ($r['pid'] ?? 0), $results);
+        $this->assertCount(20, array_unique($pids), 'expected 20 distinct child PIDs');
     }
 
     public function test_parallel_capture_vs_release_on_the_same_hold_never_double_credits(): void
