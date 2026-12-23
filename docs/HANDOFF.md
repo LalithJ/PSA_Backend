@@ -4,7 +4,7 @@
 
 Repo: M:\\Projects\\Laravel\\PSA\\PSA\_Updated\_Version\\psb
 
-Branch: audit/credit-flow-verification (unpushed; latest commit 6c88104)
+Branch: audit/credit-flow-verification (unpushed; latest commit 951d1f7)
 
 
 
@@ -154,7 +154,25 @@ Task 2 (fixes), commits on this branch:
 
 &#x20;      4 old-only rows deactivated. Runbook: docs/TOPUP\_PACKAGES\_RUNBOOK.md.
 
-&#x20;      Tests: TopupPackageSeederTest (6), TopUpFeatureTest (19), StripeCheckoutWebhookTest (22).
+&#x20;      Tests: TopupPackageSeederTest (6), TopUpFeatureTest (19), StripeCheckoutWebhookTest (26 after item o).
+
+\[x] o. Stripe webhook amount/price verification: DONE (951d1f7).
+
+&#x20;      checkout.session.completed top-up: verifies paid price id (line_items or Stripe
+
+&#x20;      allLineItems fallback) == package.stripe_price_id AND amount_total == price*100.
+
+&#x20;      Mismatch -> no credit, Log::warning + unfulfilled record (alerts OPS\_ALERT\_EMAIL,
+
+&#x20;      ids only), reason price\_mismatch / amount\_mismatch. Replays stay uncredited.
+
+&#x20;      Tests: 4 new (mismatch price, mismatch amount, both match credits once, replay after
+
+&#x20;      mismatch); existing happy-path events updated with amount\_total/line\_items.
+
+&#x20;      FULL PHP suite: 407 tests, 2474 assertions, OK, exit 0 (10:49).
+
+&#x20;      Python: 19 tests OK (1 skipped, opt-in MySQL); MySQL smoke 1 test OK.
 
 
 
