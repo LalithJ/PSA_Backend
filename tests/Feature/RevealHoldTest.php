@@ -9,6 +9,7 @@ use App\Models\RevealedContact;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use Tests\TestCase;
@@ -196,7 +197,7 @@ class RevealHoldTest extends TestCase
         $this->assertSame(1, $hold->amount);
         $this->assertSame($job->id, (int) $hold->holdable_id);
         $this->assertSame($job->job_uuid, $hold->reference_id);
-        $this->assertTrue($hold->expires_at->between(now()->addMinutes(14), now()->addMinutes(16)));
+        $this->assertTrue($hold->expires_at->between(now()->addMinutes(59), now()->addMinutes(61)));
 
         $this->assertDatabaseHas('credit_transactions', [
             'user_id' => $user->id,
@@ -403,7 +404,7 @@ class RevealHoldTest extends TestCase
         $this->expectException(\InvalidArgumentException::class);
 
         app(\App\Services\CreditService::class)->hold(
-            $user->id, 1, 'bad wallet', null, null, null, 'ai_gen'
+            $user->id, 1, 'bad wallet', null, null, null, 'bogus'
         );
     }
 
@@ -437,7 +438,7 @@ class RevealHoldTest extends TestCase
     public function test_discovery_rethrows_unrelated_runtime_exceptions(): void
     {
         $this->app->instance(\App\Services\CreditService::class, new class extends \App\Services\CreditService {
-            public function hold(int $userId, int $cost, string $description, ?string $referenceId = null, ?\Illuminate\Database\Eloquent\Model $holdable = null, ?\Illuminate\Support\Carbon $expiresAt = null, string $wallet = 'reveal', string $ledgerType = 'reveal_credit_deduction'): \App\Models\CreditHold
+            public function hold(int $userId, int $cost, string $description, ?string $referenceId = null, ?\Illuminate\Database\Eloquent\Model $holdable = null, ?\Illuminate\Support\Carbon $expiresAt = null, string $wallet = 'reveal', ?string $ledgerType = null): \App\Models\CreditHold
             {
                 throw new \RuntimeException('boom: unrelated failure');
             }
@@ -553,5 +554,108 @@ class RevealHoldTest extends TestCase
 
         $this->assertSame('released', CreditHold::where('holdable_id', $doneJob->id)->value('status'));
         $this->assertSame('held', CreditHold::where('holdable_id', $freshJob->id)->value('status'));
+    }
+
+    public function test_queued_job_keeps_the_queued_ttl_and_survives_past_fifteen_minutes(): void
+    {
+        $user = $this->makeUser(5);
+        $person = $this->makePerson();
+
+        $this->reveal($user, $person)->assertStatus(202);
+
+        $hold = CreditHold::firstOrFail();
+        $this->assertTrue($hold->expires_at->between(now()->addMinutes(59), now()->addMinutes(61)));
+
+        // Past the old 15-minute window, still inside the queued TTL.
+        $this->travel(30)->minutes();
+        $this->reconcile();
+
+        $this->assertSame('held', $hold->fresh()->status);
+        $this->assertSame('pending', EmailScraperJob::firstOrFail()->status);
+        $this->assertSame(4, (int) $user->fresh()->reveal_monthly_credits);
+
+        // Past the queued TTL.
+        $this->travel(31)->minutes();
+        $this->reconcile();
+
+        $this->assertSame('released', $hold->fresh()->status);
+        $this->assertSame('failed', EmailScraperJob::firstOrFail()->status);
+        $this->assertSame(5, (int) $user->fresh()->reveal_monthly_credits);
+    }
+
+    public function test_processing_job_uses_the_running_lease_not_the_queued_ttl(): void
+    {
+        $user = $this->makeUser(5);
+        $person = $this->makePerson();
+
+        $this->reveal($user, $person)->assertStatus(202);
+
+        $job = EmailScraperJob::firstOrFail();
+        $hold = CreditHold::firstOrFail();
+
+        // The worker picked the job up; the queued TTL already elapsed.
+        $job->update(['status' => 'processing', 'progress' => 50]);
+        $hold->update(['expires_at' => now()->subMinute()]);
+
+        $this->reconcile();
+
+        // Still running: the queued expiry no longer kills it; the lease starts now.
+        $job->refresh();
+        $this->assertSame('processing', $job->status);
+        $this->assertSame('held', $hold->fresh()->status);
+        $this->assertNotNull($job->started_at, 'reconciler stamps started_at on first sight');
+        $started = $job->started_at->copy();
+
+        // A second pass does not restart the lease.
+        $this->travel(4)->minutes();
+        $this->reconcile();
+
+        $this->assertTrue($job->fresh()->started_at->eq($started));
+        $this->assertSame('held', $hold->fresh()->status);
+
+        // Lease expired (10 min without a touch).
+        $this->travel(7)->minutes();
+        $this->reconcile();
+
+        $job->refresh();
+        $this->assertSame('failed', $job->status);
+        $this->assertSame('timed out waiting for enrichment', $job->error_message);
+        $this->assertSame('released', $hold->fresh()->status);
+        $this->assertSame(5, (int) $user->fresh()->reveal_monthly_credits);
+    }
+
+    public function test_a_job_that_completes_after_its_hold_was_released_is_logged_once(): void
+    {
+        Log::spy();
+
+        $user = $this->makeUser(1);
+        $person = $this->makePerson();
+
+        $this->reveal($user, $person)->assertStatus(202);
+
+        $job = EmailScraperJob::firstOrFail();
+        $hold = CreditHold::firstOrFail();
+
+        $this->travel(61)->minutes();
+        $this->reconcile();
+
+        $this->assertSame('released', $hold->fresh()->status);
+        $this->assertSame('failed', $job->fresh()->status);
+
+        // The external worker finishes late.
+        $this->travel(2)->minutes();
+        $person->update(['email' => 'late@example.com']);
+        $job->update(['status' => 'completed', 'progress' => 100, 'completed_at' => now()]);
+
+        $this->reconcile();
+        $this->reconcile();
+
+        Log::shouldHaveReceived('warning')
+            ->withArgs(fn ($message) => $message === 'reveal job completed after hold release')
+            ->once();
+
+        // Still refunded, no reveal written.
+        $this->assertSame(1, (int) $user->fresh()->reveal_monthly_credits);
+        $this->assertSame(0, RevealedContact::count());
     }
 }

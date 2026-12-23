@@ -208,7 +208,6 @@ use Illuminate\Support\Str;
                      'last_name' => $person->last_name,
                      'target_type' => $type
                  ],
-                 'started_at' => now(),
              ]);
 
              // 💳 RESERVE ONE CREDIT NOW (hold -> capture on found, release on

@@ -10,6 +10,7 @@ use App\Models\User;
 use App\Services\ContactRevealService;
 use App\Services\CreditService;
 use Illuminate\Console\Command;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 
 /**
@@ -66,7 +67,73 @@ class ReconcileEmailScraperJobs extends Command
             }
         }
 
+        $this->logCompletedAfterRelease();
+
         return self::SUCCESS;
+    }
+
+    /**
+     * A job that finished AFTER its hold was released (queued past the TTL) is
+     * dropped by reconcileOne (no held hold left). Surface it once instead of
+     * losing it silently.
+     */
+    private function logCompletedAfterRelease(): void
+    {
+        $rows = DB::table('email_scraper_jobs as j')
+            ->join('credit_holds as h', function ($join) {
+                $join->on('h.holdable_id', '=', 'j.id')
+                    ->where('h.holdable_type', EmailScraperJob::class)
+                    ->where('h.wallet', 'reveal')
+                    ->where('h.status', CreditHold::STATUS_RELEASED);
+            })
+            ->where('j.status', 'completed')
+            ->whereNotNull('j.completed_at')
+            ->whereColumn('j.completed_at', '>', 'h.released_at')
+            ->where('j.completed_at', '>', now()->subDay())
+            ->orderByDesc('j.id')
+            ->limit(50)
+            ->get(['j.id', 'j.job_uuid', 'j.user_id', 'h.released_at', 'j.completed_at']);
+
+        foreach ($rows as $row) {
+            // One log line per job (the reconciler runs every minute).
+            if (! \Illuminate\Support\Facades\Cache::add('reveal:completed_after_release:' . $row->id, 1, now()->addDays(30))) {
+                continue;
+            }
+
+            \Illuminate\Support\Facades\Log::warning('reveal job completed after hold release', [
+                'job_id' => $row->id,
+                'job_uuid' => $row->job_uuid,
+                'user_id' => $row->user_id,
+                'released_at' => (string) $row->released_at,
+                'completed_at' => (string) $row->completed_at,
+            ]);
+        }
+    }
+
+    /**
+     * When does this job's hold time out?
+     *  - pending  : the queued TTL stored on the hold (expires_at).
+     *  - processing: running lease — 10 min since the job row was last touched
+     *    (started_at, stamped on first observation, or a worker heartbeat).
+     */
+    private function deadlineFor(EmailScraperJob $job, CreditHold $hold): ?Carbon
+    {
+        if ($job->status === 'processing') {
+            if ($job->started_at === null) {
+                // First time we see it running: start the lease now.
+                $job->started_at = now();
+                $job->save();
+            }
+
+            $last = $job->started_at;
+            if ($job->updated_at && $job->updated_at->gt($last)) {
+                $last = $job->updated_at;
+            }
+
+            return $last->copy()->addMinutes((int) config('credits.reveal_hold_running_lease_minutes', 10));
+        }
+
+        return $hold->expires_at;
     }
 
     private function reconcileOne(CreditHold $hold, CreditService $credits, ContactRevealService $reveal): void
@@ -129,16 +196,18 @@ class ReconcileEmailScraperJobs extends Command
             return;
         }
 
-        if ($locked->expires_at && $locked->expires_at->lt(now())) {
-            if (in_array($job->status, ['pending', 'processing'], true)) {
+        if (in_array($job->status, ['pending', 'processing'], true)) {
+            $deadline = $this->deadlineFor($job, $locked);
+
+            if ($deadline && $deadline->lt(now())) {
                 $job->update([
                     'status' => 'failed',
                     'progress' => 100,
                     'error_message' => 'timed out waiting for enrichment',
                 ]);
-            }
 
-            $credits->releaseHold($locked, 'Refund: enrichment timed out');
+                $credits->releaseHold($locked, 'Refund: enrichment timed out');
+            }
         }
     }
 }

@@ -15,7 +15,12 @@ return [
     |
     */
 
-    'reveal_hold_ttl_minutes' => (int) env('REVEAL_HOLD_TTL_MINUTES', 15),
+    'reveal_hold_ttl_minutes' => (int) env('REVEAL_HOLD_TTL_MINUTES', 60),
+
+    // Running lease: once the worker moves the job to `processing`, the hold
+    // times out when the job row has not been touched (heartbeat) for this
+    // long. A queued job gets the full queued TTL above.
+    'reveal_hold_running_lease_minutes' => (int) env('REVEAL_HOLD_RUNNING_LEASE_MINUTES', 10),
 
     // AI generation reservation TTL (reserve -> provider call -> capture/release).
     'ai_hold_ttl_minutes' => (int) env('AI_HOLD_TTL_MINUTES', 10),

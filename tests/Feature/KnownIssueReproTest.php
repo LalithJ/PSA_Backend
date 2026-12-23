@@ -416,7 +416,7 @@ class KnownIssueReproTest extends TestCase
     //    was released as timed out. What does the user end up with?
     // =====================================================================
 
-    public function test_A_hold_ttl_released_while_job_queued_then_late_completion_is_silently_dropped(): void
+    public function test_A_queued_hold_survives_its_ttl_window_and_a_late_completion_is_logged(): void
     {
         $user = $this->user(['reveal_monthly_credits' => 1]);
         $person = $this->person();
@@ -425,10 +425,16 @@ class KnownIssueReproTest extends TestCase
 
         $job = EmailScraperJob::firstOrFail();
         $hold = CreditHold::firstOrFail();
-        $this->assertTrue($hold->expires_at->between(now()->addMinutes(14), now()->addMinutes(16)));
+        $this->assertTrue($hold->expires_at->between(now()->addMinutes(59), now()->addMinutes(61)));
 
-        // Job sits queued past the 15-minute hold TTL.
-        $this->travel(16)->minutes();
+        // Still inside the queued TTL: the reconciler leaves the hold alone.
+        $this->travel(30)->minutes();
+        $this->artisan('email-scraper:reconcile')->assertExitCode(0);
+        $this->assertSame('held', $hold->fresh()->status);
+        $this->assertSame('pending', $job->fresh()->status);
+
+        // Past the queued TTL: job fails and the credit is refunded.
+        $this->travel(31)->minutes();
         $this->artisan('email-scraper:reconcile')->assertExitCode(0);
 
         $this->assertSame('released', $hold->fresh()->status);
@@ -436,13 +442,14 @@ class KnownIssueReproTest extends TestCase
         $this->assertSame(1, (int) $user->fresh()->reveal_monthly_credits, 'credit was refunded');
 
         // The external worker was still working and finishes the job later.
+        $this->travel(2)->minutes();
         $person->update(['email' => 'found@example.com']);
         $job->update(['status' => 'completed', 'progress' => 100, 'completed_at' => now()]);
 
         $this->artisan('email-scraper:reconcile')->assertExitCode(0);
 
-        // FINDING: the refunded user gets NOTHING — no reveal, no capture, no
-        // alert, and the job silently flips from failed -> completed.
+        // Still no reveal for the refunded user; the drop is surfaced as a log
+        // warning (`logCompletedAfterRelease`, asserted in RevealHoldTest).
         $this->assertSame(0, RevealedContact::count(), 'no reveal written');
         $this->assertSame(1, (int) $user->fresh()->reveal_monthly_credits, 'still refunded');
         $this->assertSame('completed', $job->fresh()->status, 'late worker overwrote failed');
