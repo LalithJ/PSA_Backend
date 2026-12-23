@@ -30,9 +30,13 @@ class RunSearchJobs extends Command
         // P7: clamp the batch size.
         $limit = max(1, min(500, (int) $this->option('limit')));
 
+        // Oldest updated_at first: active/stale jobs are always reached even when
+        // there are more active jobs than the batch limit (latest(created_at)
+        // could starve old stuck jobs forever).
         $active = SearchJob::query()
             ->whereNotIn('status', SearchJob::TERMINAL)
-            ->latest('created_at')
+            ->orderBy('updated_at')
+            ->orderBy('uuid')
             ->limit($limit)
             ->get();
 

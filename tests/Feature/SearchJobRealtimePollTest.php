@@ -668,6 +668,46 @@ class SearchJobRealtimePollTest extends TestCase
         $this->assertCount(1, $calls->getArrayCopy());
     }
 
+    public function test_search_jobs_run_command_picks_the_oldest_updated_active_jobs_first(): void
+    {
+        $user = $this->user();
+        $j1 = $this->makeJob($user, SearchJob::STATUS_RUNNING, 10);
+        $j2 = $this->makeJob($user, SearchJob::STATUS_RUNNING, 10);
+        $j3 = $this->makeJob($user, SearchJob::STATUS_RUNNING, 10);
+
+        // created_at: j1 oldest -> j3 newest (the old latest(created_at) order).
+        // updated_at: j3 oldest -> j1 newest (the new order).
+        $now = now();
+        SearchJob::where('uuid', $j1->uuid)->update(['created_at' => $now->copy()->subMinutes(30), 'updated_at' => $now]);
+        SearchJob::where('uuid', $j2->uuid)->update(['created_at' => $now->copy()->subMinutes(20), 'updated_at' => $now->copy()->subMinutes(20)]);
+        SearchJob::where('uuid', $j3->uuid)->update(['created_at' => $now->copy()->subMinutes(10), 'updated_at' => $now->copy()->subMinutes(30)]);
+
+        $calls = new \ArrayObject();
+        $provider = $this->fakeProvider(['status' => ['state' => 'pending']]);
+        $runner = new class($provider, $calls) extends SearchJobRunner {
+            public function __construct($provider, public \ArrayObject $calls)
+            {
+                parent::__construct($provider, new class extends PromotedDataImporter {
+                    public function importResults(array $records): int { return 0; }
+                });
+            }
+
+            public function runJob(string $searchJobUuid): array
+            {
+                $this->calls[] = $searchJobUuid;
+
+                return ['uuid' => $searchJobUuid, 'status' => SearchJob::STATUS_RUNNING];
+            }
+        };
+
+        $this->app->instance(SearchJobRunner::class, $runner);
+
+        // More active jobs (3) than the limit (2): the two OLDEST updated_at win.
+        $this->artisan('search-jobs:run', ['--limit' => 2])->assertExitCode(0);
+
+        $this->assertSame([$j3->uuid, $j2->uuid], $calls->getArrayCopy());
+    }
+
     public function test_batch_of_only_existing_people_finishes_succeeded_not_no_results(): void
     {
         $user = $this->user();
