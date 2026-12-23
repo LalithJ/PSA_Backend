@@ -211,12 +211,30 @@ class CreditService
 
         $user = User::where('id', $locked->user_id)->lockForUpdate()->first();
 
-        if ($user) {
-            if ($locked->source === 'monthly') {
-                $user->increment('reveal_monthly_credits', $locked->amount);
-            } else {
-                $user->increment('reveal_topup_credits', $locked->amount);
-            }
+        if (! $user) {
+            // The account row is gone (orphaned hold). There is no wallet to
+            // refund and no user to attach a ledger row to, so close the hold
+            // without writing a refund row — otherwise every reconciler tick
+            // retries and hits the FK constraint forever.
+            \Illuminate\Support\Facades\Log::warning('credit hold released without user row', [
+                'hold_id' => $locked->id,
+                'user_id' => $locked->user_id,
+                'amount' => $locked->amount,
+                'reason' => $reason,
+            ]);
+
+            $locked->update([
+                'status' => CreditHold::STATUS_RELEASED,
+                'released_at' => now(),
+            ]);
+
+            return null;
+        }
+
+        if ($locked->source === 'monthly') {
+            $user->increment('reveal_monthly_credits', $locked->amount);
+        } else {
+            $user->increment('reveal_topup_credits', $locked->amount);
         }
 
         $transaction = CreditTransaction::create([

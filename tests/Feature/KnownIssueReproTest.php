@@ -832,17 +832,13 @@ class KnownIssueReproTest extends TestCase
         DB::table('users')->where('id', $user->id)->delete();
         DB::statement('SET FOREIGN_KEY_CHECKS=1');
 
-        // FINDING: the user row is gone; releaseHold() still tries to write the
-        // +1 refund ledger row and the FK rejects it -> throws, hold stays held
-        // (a retrying reconciler hits the same failure forever).
-        try {
-            app(CreditService::class)->releaseHold($hold, 'Refund: orphan');
-            $this->fail('expected a foreign-key failure on the refund ledger row');
-        } catch (\Illuminate\Database\QueryException $e) {
-            $this->assertStringContainsString('1452', $e->getMessage());
-        }
+        // Fixed: no user row to refund -> the hold is closed WITHOUT a refund
+        // ledger row (no FK violation, no infinite reconciler retry).
+        $tx = app(CreditService::class)->releaseHold($hold, 'Refund: orphan');
 
-        $this->assertSame('held', $hold->fresh()->status);
+        $this->assertNull($tx);
+        $this->assertSame('released', $hold->fresh()->status);
+        $this->assertNull($hold->fresh()->release_transaction_id);
         $this->assertSame(0, CreditTransaction::where('type', 'reveal_credit_refund')->where('user_id', $user->id)->count());
     }
 }
