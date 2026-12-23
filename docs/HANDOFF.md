@@ -4,7 +4,7 @@
 
 Repo: M:\\Projects\\Laravel\\PSA\\PSA\_Updated\_Version\\psb
 
-Branch: audit/credit-flow-verification (unpushed; latest commit 1ac33de + item v)
+Branch: audit/credit-flow-verification (unpushed; latest commit f1abbce)
 
 
 
@@ -315,6 +315,26 @@ Task 2 (fixes), commits on this branch:
 &#x20;      origin/main, not on origin; tag archive/stripe\-subscriptions\-2026\-12 at d9481ba is on
 
 &#x20;      origin; 10 commits after the tag unpushed; working tree clean.
+
+\[x] w. Access, repo hygiene, test rename, seeder env: DONE.
+
+&#x20;      1. (2ef4890) EmailScraperJobController: checkProgress + show allow the job owner OR a
+
+&#x20;         user with a credit\_holds row (any status) holdable = the job. Test: A owner 200,
+
+&#x20;         B shared-job holder 200, C no hold 404; B still 200 after hold released.
+
+&#x20;      2. (dee4a2f) root scratch scripts (_\*.php x7, copy.bat, generate\_clean\_migrations.php)
+
+&#x20;         removed from git; copies kept in M:\Projects\Laravel\PSA\PSA\_Updated\_Version\psb\_scratch\_scripts.
+
+&#x20;      3. (c2ae4ff) KnownIssueReproTest -> CreditFlowRegressionTest; 4 stale test names fixed;
+
+&#x20;         doc refs updated. Group tag still known\-issue.
+
+&#x20;      4. (f1abbce) DatabaseSeeder runs PeopleSeeder only in local/testing; test asserts
+
+&#x20;         production skips it while plans (3) + topup packages (7) still seed.
 
 
 
