@@ -67,7 +67,13 @@ class ReconcileEmailScraperJobs extends Command
             }
         }
 
-        $this->logCompletedAfterRelease();
+        try {
+            $this->logCompletedAfterRelease();
+        } catch (\Throwable $e) {
+            // Best-effort visibility scan: a cache/query failure must never
+            // abort the reconcile run.
+            report($e);
+        }
 
         return self::SUCCESS;
     }

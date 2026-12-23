@@ -8,6 +8,7 @@ use App\Models\Person;
 use App\Models\RevealedContact;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
@@ -657,5 +658,30 @@ class RevealHoldTest extends TestCase
         // Still refunded, no reveal written.
         $this->assertSame(1, (int) $user->fresh()->reveal_monthly_credits);
         $this->assertSame(0, RevealedContact::count());
+    }
+
+    public function test_a_cache_failure_in_the_completed_after_release_scan_does_not_abort_the_reconcile(): void
+    {
+        $user = $this->makeUser(1);
+        $person = $this->makePerson();
+
+        $this->reveal($user, $person)->assertStatus(202);
+
+        $job = EmailScraperJob::firstOrFail();
+        $hold = CreditHold::firstOrFail();
+
+        $this->travel(61)->minutes();
+        $this->reconcile();
+
+        $this->assertSame('released', $hold->fresh()->status);
+
+        $this->travel(2)->minutes();
+        $person->update(['email' => 'late@example.com']);
+        $job->update(['status' => 'completed', 'progress' => 100, 'completed_at' => now()]);
+
+        Cache::shouldReceive('add')->andThrow(new \RuntimeException('cache store down'));
+
+        // The scan is best-effort: a broken cache must not fail the command.
+        $this->artisan('email-scraper:reconcile')->assertExitCode(0);
     }
 }
