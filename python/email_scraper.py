@@ -278,11 +278,19 @@ def _process_claimed_job(connection, cursor, job_id, match_type, job):
 
     # 4. Call the provider (Prospeo is disabled; Anysite only).
     provider_error = None
+    started = time.perf_counter()
     try:
         discovered_value = fetch_emails_from_anysite(linkedin_url)
     except ProviderError as e:
         discovered_value = None
         provider_error = str(e)
+    latency_ms = int((time.perf_counter() - started) * 1000)
+
+    outcome = "error" if provider_error else ("ok" if discovered_value else "empty")
+    print(
+        f"[{datetime.now()}] {WORKER_ID} job={job_id} provider=anysite "
+        f"latency_ms={latency_ms} outcome={outcome}"
+    )
 
     # 5. Inject Findings & 6. Finalize with correct status
     if provider_error:

@@ -153,3 +153,14 @@ running, that is ~10 min after the last beat.
 `python -m unittest discover -s python/tests -v` — 14 tests, no MySQL and no network (fake DB
 cursor + mocked `requests.post`).
 
+### Provider latency (j.6)
+
+Each job now logs one line:
+`[ts] <WORKER_ID> job=<id> provider=anysite latency_ms=<n> outcome=ok|empty|error`.
+
+**Observed p50/p95: NOT AVAILABLE.** No worker log file exists (the pre-hardening script only
+printed to stdout and nothing captured it; `M:\Projects\python\emailscraper\` holds only the
+script). Once the worker runs with stdout captured, size workers as
+`ceil(arrival_rate_per_min * (p95_latency_s + poll_interval_s) / 60)` per worker, and keep the
+provider's concurrency limit (Anysite/Prospeo rate limits) as the hard cap.
+

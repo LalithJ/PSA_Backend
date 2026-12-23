@@ -355,6 +355,22 @@ class EmailScraperTest(unittest.TestCase):
         for job in self.db.jobs.values():
             self.assertEqual('processing', job['status'])
 
+    # --- item j.6: provider latency log ------------------------------------
+
+    def test_latency_is_logged_per_job(self):
+        import io
+        from contextlib import redirect_stdout
+
+        self.db.add_job(9)
+        self.db.leads["p-1"] = "https://www.linkedin.com/in/someone"
+
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            self.run_worker(post=lambda *a, **k: provider_response(200, payload=[{"email": "a@b.com"}]))
+
+        output = buffer.getvalue()
+        self.assertRegex(output, r"job=9 provider=anysite latency_ms=\d+ outcome=ok")
+
 
 if __name__ == "__main__":
     unittest.main()
