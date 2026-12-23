@@ -248,8 +248,8 @@ class TopUpFeatureTest extends TestCase
 
     public function test_packages_lists_all_wallets(): void
     {
-        $reveal = $this->makePackage('reveal', 10);
-        $ai = $this->makePackage('ai_gen', 50);
+        $reveal = $this->makePackage('reveal', 100);
+        $ai = $this->makePackage('ai_gen', 600);
         $user = $this->makeUser();
 
         $this->getJson('/api/topup-packages', $this->authHeaders($user))
@@ -261,8 +261,8 @@ class TopUpFeatureTest extends TestCase
 
     public function test_packages_filters_by_wallet(): void
     {
-        $this->makePackage('reveal', 10);
-        $this->makePackage('ai_gen', 50);
+        $this->makePackage('reveal', 100);
+        $this->makePackage('ai_gen', 600);
         $user = $this->makeUser();
 
         $this->getJson('/api/topup-packages?wallet=ai_gen', $this->authHeaders($user))
@@ -391,7 +391,7 @@ class TopUpFeatureTest extends TestCase
 
     public function test_packages_expose_payment_gateway_required_flag(): void
     {
-        $this->makePackage('ai_gen', 50, true, true);
+        $this->makePackage('ai_gen', 600, true, true);
         $user = $this->makeUser();
 
         $this->getJson('/api/topup-packages?wallet=ai_gen', $this->authHeaders($user))
