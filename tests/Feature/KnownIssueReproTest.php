@@ -597,9 +597,8 @@ class KnownIssueReproTest extends TestCase
             }
         }
 
-        // FINDING (cost abuse): a user with ZERO AI credits still reaches the
-        // paid provider on every request; the charge fails afterwards.
-        $this->assertSame(5, $provider->calls, '0 credits still made 5 provider calls');
+        // Fixed: the balance pre-check stops a zero-credit user before the provider.
+        $this->assertSame(0, $provider->calls, '0 credits must not reach the provider');
         $this->assertSame(5, $failed);
         $this->assertSame(0, GeneratedMessage::count());
     }
@@ -640,9 +639,9 @@ class KnownIssueReproTest extends TestCase
             }
         }
 
-        // FINDING: the AI provider is called BEFORE the credit is reserved, so
-        // 9 of 10 requests burn a provider call and then fail on the charge.
-        $this->assertSame(10, $provider->calls, '10 paid provider calls for 1 credit (ok=' . $ok . ', failed=' . $failed . ', first=' . $firstError . ')');
+        // Fixed: the credit is reserved BEFORE the provider call, so only the
+        // winning request reaches the provider; the other 9 fail on the reserve.
+        $this->assertSame(1, $provider->calls, 'provider calls for 1 credit (ok=' . $ok . ', failed=' . $failed . ', first=' . $firstError . ')');
         $this->assertSame(1, $ok);
         $this->assertSame(9, $failed);
         $this->assertSame(1, GeneratedMessage::count());

@@ -118,13 +118,16 @@ class CreditService
         ?Model $holdable = null,
         ?Carbon $expiresAt = null,
         string $wallet = 'reveal',
-        string $ledgerType = 'reveal_credit_deduction',
+        ?string $ledgerType = null,
     ): CreditHold {
-        // U7: holds are reveal-only today; any other wallet is a programming
-        // error, not an insufficient-credits condition — fail loudly.
-        if ($wallet !== 'reveal') {
-            throw new \InvalidArgumentException("CreditService::hold() supports wallet 'reveal' only, got '{$wallet}'.");
+        if (! in_array($wallet, ['reveal', 'ai_gen'], true)) {
+            throw new \InvalidArgumentException("CreditService::hold() supports wallets 'reveal' and 'ai_gen', got '{$wallet}'.");
         }
+
+        $ledgerType ??= $wallet === 'ai_gen' ? 'ai_gen_credit_deduction' : 'reveal_credit_deduction';
+        [$monthlyCol, $topupCol] = $wallet === 'ai_gen'
+            ? ['ai_gen_monthly_credits', 'ai_gen_topup_credits']
+            : ['reveal_monthly_credits', 'reveal_topup_credits'];
 
         $user = User::where('id', $userId)
             ->lockForUpdate()
@@ -134,7 +137,7 @@ class CreditService
             throw new RuntimeException('User not found.');
         }
 
-        $available = $user->reveal_monthly_credits + $user->reveal_topup_credits;
+        $available = $user->{$monthlyCol} + $user->{$topupCol};
 
         if ($available < $cost) {
             throw new InsufficientRevealCreditsException('Insufficient reveal credits.');
@@ -142,12 +145,12 @@ class CreditService
 
         // U7: a hold must be covered by a single wallet (monthly or topup) so
         // releaseHold() can refund to exactly the wallet that paid.
-        if ($user->reveal_monthly_credits >= $cost) {
+        if ($user->{$monthlyCol} >= $cost) {
             $source = 'monthly';
-            $user->decrement('reveal_monthly_credits', $cost);
-        } elseif ($user->reveal_topup_credits >= $cost) {
+            $user->decrement($monthlyCol, $cost);
+        } elseif ($user->{$topupCol} >= $cost) {
             $source = 'topup';
-            $user->decrement('reveal_topup_credits', $cost);
+            $user->decrement($topupCol, $cost);
         } else {
             throw new RuntimeException('Credit hold cost must be covered by one wallet (monthly or topup).');
         }
@@ -231,16 +234,18 @@ class CreditService
             return null;
         }
 
+        $isAi = $locked->wallet === 'ai_gen';
+
         if ($locked->source === 'monthly') {
-            $user->increment('reveal_monthly_credits', $locked->amount);
+            $user->increment($isAi ? 'ai_gen_monthly_credits' : 'reveal_monthly_credits', $locked->amount);
         } else {
-            $user->increment('reveal_topup_credits', $locked->amount);
+            $user->increment($isAi ? 'ai_gen_topup_credits' : 'reveal_topup_credits', $locked->amount);
         }
 
         $transaction = CreditTransaction::create([
             'user_id' => $locked->user_id,
             'amount' => $locked->amount,
-            'type' => 'reveal_credit_refund',
+            'type' => $isAi ? 'ai_gen_credit_refund' : 'reveal_credit_refund',
             'description' => $reason,
             'reference_id' => $locked->reference_id,
         ]);

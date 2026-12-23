@@ -17,4 +17,8 @@ return [
 
     'reveal_hold_ttl_minutes' => (int) env('REVEAL_HOLD_TTL_MINUTES', 15),
 
+    // AI generation reservation TTL (reserve -> provider call -> capture/release).
+    'ai_hold_ttl_minutes' => (int) env('AI_HOLD_TTL_MINUTES', 10),
+
 ];
+

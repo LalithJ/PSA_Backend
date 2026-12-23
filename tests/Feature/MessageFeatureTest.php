@@ -116,6 +116,25 @@ class MessageFeatureTest extends TestCase
             $t->timestamps();
         });
 
+        Schema::create('credit_holds', function ($t) {
+            $t->id();
+            $t->foreignId('user_id')->constrained()->onDelete('cascade');
+            $t->string('wallet', 16)->default('reveal');
+            $t->enum('source', ['monthly', 'topup']);
+            $t->integer('amount');
+            $t->enum('status', ['held', 'captured', 'released'])->default('held');
+            $t->string('holdable_type')->nullable();
+            $t->unsignedBigInteger('holdable_id')->nullable();
+            $t->string('reference_id')->nullable();
+            $t->string('description')->nullable();
+            $t->unsignedBigInteger('credit_transaction_id')->nullable();
+            $t->unsignedBigInteger('release_transaction_id')->nullable();
+            $t->timestamp('expires_at')->nullable();
+            $t->timestamp('captured_at')->nullable();
+            $t->timestamp('released_at')->nullable();
+            $t->timestamps();
+        });
+
         Schema::create('my_contacts', function ($t) {
             $t->uuid('id')->primary();
             $t->foreignId('user_id')->constrained()->onDelete('cascade');
@@ -498,7 +517,12 @@ class MessageFeatureTest extends TestCase
         $user->refresh();
         $this->assertSame(2, $user->ai_gen_monthly_credits, 'Failed generation must not spend a credit.');
         $this->assertDatabaseCount('generated_messages', 0);
-        $this->assertDatabaseCount('credit_transactions', 0);
+
+        // Reserve-first: the hold is taken before the provider call and released
+        // on failure -> a deduction + a matching refund, net zero.
+        $this->assertSame(1, \App\Models\CreditTransaction::where('type', 'ai_gen_credit_deduction')->count());
+        $this->assertSame(1, \App\Models\CreditTransaction::where('type', 'ai_gen_credit_refund')->count());
+        $this->assertSame('released', \App\Models\CreditHold::firstOrFail()->status);
     }
 
     public function test_history_scoped_to_user_and_contact(): void

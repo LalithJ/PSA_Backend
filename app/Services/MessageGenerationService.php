@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Contracts\AIProvider;
+use App\Models\CreditTransaction;
 use App\Models\GeneratedMessage;
 use App\Models\Person;
 use App\Models\User;
@@ -27,7 +28,9 @@ class MessageGenerationService
         private AIProvider $provider,
         private ContactMessageContextBuilder $contextBuilder,
         private AiGenCreditService $credits,
+        private ?CreditService $holds = null,
     ) {
+        $this->holds ??= app(CreditService::class);
     }
 
     /**
@@ -66,10 +69,36 @@ class MessageGenerationService
         $system = $this->systemInstructions();
         $prompt = $this->buildPrompt($contact, $email, $snapshot, $instruction, $tone, $length);
 
-        // 3. Call the AI provider OUTSIDE the DB transaction. On failure, nothing is charged.
+        // 2b. Pre-check + RESERVE FIRST: a user with no AI credits must never
+        // reach the paid provider, and concurrent requests must not both call
+        // it on one credit. The reservation (a credit_holds row on the ai_gen
+        // wallet) is taken before the provider call and released on failure.
+        if ($this->credits->availableCredits($user->id) < AiGenCreditService::GENERATION_COST) {
+            throw new \App\Exceptions\InsufficientAiGenCreditsException('Insufficient AI generation credits.');
+        }
+
+        try {
+            $hold = DB::transaction(fn () => $this->holds->hold(
+                $user->id,
+                AiGenCreditService::GENERATION_COST,
+                "Hold: AI message for {$contact->first_name} {$contact->last_name}",
+                null,
+                null,
+                now()->addMinutes((int) config('credits.ai_hold_ttl_minutes', 10)),
+                'ai_gen',
+            ));
+        } catch (\App\Exceptions\InsufficientRevealCreditsException $e) {
+            // Lost the race for the last credit between the pre-check and the lock.
+            throw new \App\Exceptions\InsufficientAiGenCreditsException('Insufficient AI generation credits.');
+        }
+
+        // 3. Call the AI provider OUTSIDE the DB transaction. On failure, the
+        // reservation is released (refunded to the same wallet).
         try {
             $result = $this->provider->generate($system, $prompt);
         } catch (\Throwable $e) {
+            $this->holds->releaseHold($hold, 'Refund: AI generation failed');
+
             // Keep the upstream detail (status/body) in the log only; the client
             // gets a generic message (N4).
             report($e);
@@ -77,42 +106,49 @@ class MessageGenerationService
             throw new RuntimeException('Message generation failed.', 0, $e);
         }
 
-        // 4. Atomically charge credits + persist the message.
-        return DB::transaction(function () use ($user, $contact, $email, $instruction, $tone, $length, $mode, $snapshot, $result) {
-            $transaction = $this->credits->charge(
-                $user->id,
-                AiGenCreditService::GENERATION_COST,
-                'ai_gen_credit_deduction',
-                "Generated AI message for {$contact->first_name} {$contact->last_name}",
-                null, // reference_id assigned after the message id is known
-            );
+        // 4. Atomically capture the reservation + persist the message.
+        try {
+            return DB::transaction(function () use ($user, $contact, $email, $instruction, $tone, $length, $mode, $snapshot, $result, $hold) {
+                $transaction = CreditTransaction::find($hold->credit_transaction_id);
 
-            $message = GeneratedMessage::create([
-                'user_id' => $user->id,
-                'contact_id' => $contact->id,
-                'email' => $email,
-                'instruction' => $instruction,
-                'tone' => $tone,
-                'length' => $length,
-                'personalization_mode' => $mode,
-                'selected_context' => $snapshot,
-                'subject' => $result['subject'],
-                'body' => $result['body'],
-                'provider' => $result['provider'] ?? null,
-                'model' => $result['model'] ?? null,
-                'credit_transaction_id' => $transaction->id,
-            ]);
+                $message = GeneratedMessage::create([
+                    'user_id' => $user->id,
+                    'contact_id' => $contact->id,
+                    'email' => $email,
+                    'instruction' => $instruction,
+                    'tone' => $tone,
+                    'length' => $length,
+                    'personalization_mode' => $mode,
+                    'selected_context' => $snapshot,
+                    'subject' => $result['subject'],
+                    'body' => $result['body'],
+                    'provider' => $result['provider'] ?? null,
+                    'model' => $result['model'] ?? null,
+                    'credit_transaction_id' => $hold->credit_transaction_id,
+                ]);
 
-            // Link the generated message id into the ledger row's reference_id.
-            $transaction->update(['reference_id' => (string) $message->id]);
+                $this->holds->captureHold($hold);
 
-            $user->refresh();
+                $hold->update([
+                    'holdable_type' => GeneratedMessage::class,
+                    'holdable_id' => $message->id,
+                ]);
 
-            return [
-                'message' => $message,
-                'remaining' => $user->ai_gen_monthly_credits + $user->ai_gen_topup_credits,
-            ];
-        });
+                // Link the generated message id into the ledger row's reference_id.
+                $transaction?->update(['reference_id' => (string) $message->id]);
+
+                $user->refresh();
+
+                return [
+                    'message' => $message,
+                    'remaining' => $user->ai_gen_monthly_credits + $user->ai_gen_topup_credits,
+                ];
+            });
+        } catch (\Throwable $e) {
+            $this->holds->releaseHold($hold, 'Refund: AI generation failed');
+
+            throw $e;
+        }
     }
 
     /**
