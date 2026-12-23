@@ -76,11 +76,11 @@ class TopUpFeatureTest extends TestCase
         });
     }
 
-    private function makeUser(): User
+    private function makeUser(?string $email = null): User
     {
         return User::create([
             'name' => 'Tester',
-            'email' => fake()->unique()->safeEmail(),
+            'email' => $email ?? fake()->unique()->safeEmail(),
             'password' => bcrypt('secret'),
             'reveal_monthly_credits' => 3,
             'reveal_topup_credits' => 0,
@@ -112,12 +112,67 @@ class TopUpFeatureTest extends TestCase
     // ---- list packages -----------------------------------------------------
 
     /**
+     * Default (item m.2): a package without payment_gateway_required must NOT
+     * credit a regular user - direct-add is refused with 422 and no ledger row.
+     */
+    public function test_direct_purchase_is_refused_by_default_and_adds_no_credits(): void
+    {
+        $user = $this->makeUser();
+        $package = $this->makePackage('reveal', 50);
+
+        $this->postJson('/api/topup/purchase', ['package_id' => $package->id], $this->authHeaders($user))
+            ->assertStatus(422)
+            ->assertJsonPath('message', 'Direct top-up purchases are disabled.');
+
+        $this->assertSame(0, $user->fresh()->reveal_topup_credits);
+        $this->assertDatabaseCount('credit_transactions', 0);
+    }
+
+    public function test_direct_purchase_is_allowed_for_an_admin(): void
+    {
+        config(['auth.admin_emails' => ['admin@example.com']]);
+        $user = $this->makeUser('admin@example.com');
+        $package = $this->makePackage('reveal', 50);
+
+        $this->postJson('/api/topup/purchase', ['package_id' => $package->id], $this->authHeaders($user))
+            ->assertStatus(201)
+            ->assertJsonPath('topup.applied', true);
+
+        $this->assertSame(50, $user->fresh()->reveal_topup_credits);
+        $this->assertDatabaseHas('credit_transactions', [
+            'user_id' => $user->id,
+            'type' => 'reveal_topup_credit',
+            'amount' => 50,
+        ]);
+    }
+
+    public function test_direct_purchase_is_allowed_when_the_config_flag_is_on(): void
+    {
+        config(['topup.allow_direct_add' => true]);
+        $user = $this->makeUser();
+        $package = $this->makePackage('reveal', 50);
+
+        $this->postJson('/api/topup/purchase', ['package_id' => $package->id], $this->authHeaders($user))
+            ->assertStatus(201)
+            ->assertJsonPath('topup.applied', true);
+
+        $this->assertSame(50, $user->fresh()->reveal_topup_credits);
+    }
+
+    public function test_direct_add_flag_defaults_to_false(): void
+    {
+        $this->assertFalse((bool) config('topup.allow_direct_add', false));
+    }
+
+    /**
      * The session-id ledger guard only applies when a reference is passed; a
      * direct purchase passes none, so repeat purchases of the same package
-     * (and a second user's first purchase) must still credit.
+     * (and a second user's first purchase) must still credit when direct-add
+     * is explicitly enabled.
      */
     public function test_repeat_direct_purchases_of_the_same_package_each_credit(): void
     {
+        config(['topup.allow_direct_add' => true]);
         $user = $this->makeUser();
         $package = $this->makePackage('reveal', 50);
 
@@ -132,6 +187,7 @@ class TopUpFeatureTest extends TestCase
 
     public function test_two_users_can_each_buy_the_same_package(): void
     {
+        config(['topup.allow_direct_add' => true]);
         $first = $this->makeUser();
         $second = $this->makeUser();
         $package = $this->makePackage('reveal', 50);
@@ -219,6 +275,7 @@ class TopUpFeatureTest extends TestCase
 
     public function test_reveal_topup_adds_to_topup_credits_and_records_reveal_topup(): void
     {
+        config(['topup.allow_direct_add' => true]);
         $user = $this->makeUser();
         $package = $this->makePackage('reveal', 50);
 
@@ -245,6 +302,7 @@ class TopUpFeatureTest extends TestCase
 
     public function test_ai_gen_topup_adds_to_ai_gen_topup_and_records_ai_topup(): void
     {
+        config(['topup.allow_direct_add' => true]);
         $user = $this->makeUser();
         $package = $this->makePackage('ai_gen', 200);
 
@@ -289,6 +347,7 @@ class TopUpFeatureTest extends TestCase
      */
     public function test_purchase_unknown_wallet_package_returns_422_not_500(): void
     {
+        config(['topup.allow_direct_add' => true]);
         $user = $this->makeUser();
         $package = $this->makePackage('ai', 50);
 
@@ -350,6 +409,7 @@ class TopUpFeatureTest extends TestCase
      */
     public function test_ledger_uses_wallet_scoped_types_and_relations_split_systems(): void
     {
+        config(['topup.allow_direct_add' => true]);
         $user = $this->makeUser();
         $revealPack = $this->makePackage('reveal', 50);
         $aiPack = $this->makePackage('ai_gen', 200);

@@ -87,9 +87,16 @@ class TopUpService
             ];
         }
 
-        // Non-gateway path: direct-add (existing behaviour). The flag is the
-        // single source of truth — a package is routed to Stripe only when
-        // payment_gateway_required is true.
+        // Non-gateway path: direct-add. Refused by default: a package that does
+        // not require a payment gateway must not hand out credits for free.
+        // Only an admin (ADMIN_EMAILS) or an explicit config flag may do it.
+        $user = User::find($userId);
+        $allowed = ($user && $user->isAdmin()) || (bool) config('topup.allow_direct_add', false);
+
+        if (! $allowed) {
+            throw new RuntimeException('Direct top-up purchases are disabled.');
+        }
+
         $this->applyTopUp($userId, $package);
 
         return $this->buildResponse($userId, $package, null, true);
