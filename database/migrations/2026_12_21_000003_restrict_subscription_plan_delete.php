@@ -2,6 +2,7 @@
 
 use Illuminate\Database\Migrations\Migration;
 use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 
 /**
@@ -17,6 +18,10 @@ return new class extends Migration
 {
     public function up(): void
     {
+        if (DB::getDriverName() !== 'mysql') {
+            return; // SQLite cannot ALTER a foreign key in place (test schemas have no FK)
+        }
+
         Schema::table('users', function (Blueprint $table) {
             $table->dropForeign(['subscription_plan_id']);
             $table->foreign('subscription_plan_id')
@@ -28,6 +33,10 @@ return new class extends Migration
 
     public function down(): void
     {
+        if (DB::getDriverName() !== 'mysql') {
+            return;
+        }
+
         Schema::table('users', function (Blueprint $table) {
             $table->dropForeign(['subscription_plan_id']);
             $table->foreign('subscription_plan_id')

@@ -60,4 +60,19 @@ class MigrationsTest extends TestCase
         $this->assertNotNull($fk, 'users.subscription_plan_id FK missing');
         $this->assertSame('RESTRICT', strtoupper((string) $fk->rule));
     }
+
+    public function test_schema_dump_has_the_restrict_fk(): void
+    {
+        $dump = file_get_contents(database_path('schema/mysql-schema.sql'));
+
+        $this->assertStringContainsString(
+            'CONSTRAINT `users_subscription_plan_id_foreign` FOREIGN KEY (`subscription_plan_id`) REFERENCES `subscription_plans` (`id`) ON DELETE RESTRICT',
+            $dump,
+            'schema dump must match migration 2026_12_21_000003 (RESTRICT)'
+        );
+        $this->assertStringNotContainsString(
+            'CONSTRAINT `users_subscription_plan_id_foreign` FOREIGN KEY (`subscription_plan_id`) REFERENCES `subscription_plans` (`id`) ON DELETE CASCADE',
+            $dump
+        );
+    }
 }
