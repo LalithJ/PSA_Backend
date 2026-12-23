@@ -60,11 +60,7 @@ Task 2 (fixes), commits on this branch:
 
 \[x] g. AI generation: balance pre-check, reserve credit before provider call (e5acf32)
 
-\[ ] h. Repo hygiene: remove from git (git rm --cached + .gitignore): database/database.sqlite,
-
-&#x20;      backups/\*.sql, anything else tracked that should not be (logs, caches, generated files).
-
-&#x20;      Do NOT touch .env, .git, vendor, storage.
+\[x] h. Repo hygiene: DONE. database/database.sqlite and backups/*.sql were already untracked + ignored (database/.gitignore, /backups/). Untracked via git rm --cached + added to .gitignore: _ide_helper.php, _ide_helper_models.php, local_schema.json, _l0_laravel_tests.txt, database/schema/mysql-schemaBack.zip, database/schema/mysql-schema.old.sql, tests/_dbdiag.php. Deleted the 0-byte stray `store($request`. Kept database/schema/mysql-schema.sql (Laravel schema dump, loaded by migrate).
 
 \[ ] i. Still owed to the reviewer:
 

@@ -28,3 +28,13 @@ Thumbs.db
 /backups/
 .env.testing
 
+# generated / local dev artifacts (never commit)
+/database/database.sqlite
+/_ide_helper.php
+/_ide_helper_models.php
+/local_schema.json
+/_l0_laravel_tests.txt
+/database/schema/mysql-schemaBack.zip
+/database/schema/mysql-schema.old.sql
+/tests/_dbdiag.php
+
