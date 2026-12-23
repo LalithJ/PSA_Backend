@@ -11,6 +11,7 @@ Secrets are read from the environment. Never hardcode credentials here.
 import json
 import os
 import random
+import threading
 import time
 from datetime import datetime
 
@@ -25,6 +26,11 @@ ANY_SITE_ACCESS_TOKEN = os.environ.get("ANY_SITE_ACCESS_TOKEN", "")
 PROVIDER_CONNECT_TIMEOUT_SECONDS = int(os.environ.get("PROVIDER_CONNECT_TIMEOUT_SECONDS", "10"))
 PROVIDER_READ_TIMEOUT_SECONDS = int(os.environ.get("PROVIDER_READ_TIMEOUT_SECONDS", "120"))
 PROVIDER_TIMEOUT = (PROVIDER_CONNECT_TIMEOUT_SECONDS, PROVIDER_READ_TIMEOUT_SECONDS)
+
+# The reconciler times a `processing` job out after max(started_at, updated_at)
+# + 10 min. Touching updated_at while the provider call runs keeps that lease
+# alive for long calls without extending it for a dead worker.
+HEARTBEAT_INTERVAL_SECONDS = float(os.environ.get("HEARTBEAT_INTERVAL_SECONDS", "30"))
 
 DB_CONFIG = {
     "host": os.environ.get("DB_HOST", "127.0.0.1"),
@@ -153,6 +159,38 @@ def claim_next_job(cursor, connection, limit=10):
     return None
 
 
+def start_heartbeat(job_id, stop_event, interval=None):
+    """Touch `updated_at` while the job is being worked on."""
+    interval = HEARTBEAT_INTERVAL_SECONDS if interval is None else interval
+
+    def beat():
+        connection = None
+        while not stop_event.wait(interval):
+            try:
+                if connection is None:
+                    connection = get_db_connection()
+                cursor = connection.cursor()
+                cursor.execute(
+                    "UPDATE email_scraper_jobs SET updated_at = NOW() "
+                    "WHERE id = %s AND status = 'processing'",
+                    (job_id,),
+                )
+                connection.commit()
+                cursor.close()
+            except Exception as e:
+                print(f"Heartbeat error for job {job_id}: {e}")
+                try:
+                    if connection is not None:
+                        connection.close()
+                except Exception:
+                    pass
+                connection = None
+
+    thread = threading.Thread(target=beat, name=f"heartbeat-{job_id}", daemon=True)
+    thread.start()
+    return thread
+
+
 def finish_job(connection, cursor, job_id, status, error=None):
     """Close the job row: every exit path writes completed_at; failures write
     error_message. `completed` clears any stale error_message."""
@@ -187,46 +225,12 @@ def process_pending_jobs():
 
         job_id, job_uuid, match_type = job["id"], job["job_uuid"], job["match_type"]
 
-        search_params = json.loads(job["search_params"]) if isinstance(job["search_params"], str) else job["search_params"]
-        person_id = search_params.get("person_id")
-
-        # 1. Fetch the LinkedIn URL directly from the leads table using the slug
-        cursor.execute("SELECT linkedin_url FROM leads WHERE linkedin_slug = %s", (person_id,))
-        lead_row = cursor.fetchone()
-
-        # 2. Extract the URL (The Gold Standard)
-        linkedin_url = lead_row["linkedin_url"] if lead_row else None
-
-        print(f"[{datetime.now()}] Processing {person_id} with URL: {linkedin_url}")
-
-        if not linkedin_url:
-            print(f"Skipping {person_id}: No LinkedIn URL found.")
-            finish_job(connection, cursor, job_id, "failed", "No LinkedIn URL found for person")
-            return
-
-        # 3. The job is already claimed (`processing`) by claim_next_job.
-
-        # 4. Call the provider (Prospeo is disabled; Anysite only).
-        provider_error = None
+        heartbeat_stop = threading.Event()
+        start_heartbeat(job_id, heartbeat_stop)
         try:
-            discovered_value = fetch_emails_from_anysite(linkedin_url)
-        except ProviderError as e:
-            discovered_value = None
-            provider_error = str(e)
-
-        # 5. Inject Findings & 6. Finalize with correct status
-        if provider_error:
-            print(f"Provider failure for job {job_id}: {provider_error}")
-            finish_job(connection, cursor, job_id, "failed", provider_error)
-        elif discovered_value:
-            column_name = "email" if match_type == "email" else "phone"
-            db_value = json.dumps(discovered_value)
-            cursor.execute(f"UPDATE people SET {column_name} = %s WHERE id = %s", (db_value, person_id))
-            print(f"Success: Discovered {db_value}")
-            finish_job(connection, cursor, job_id, "completed")
-        else:
-            print("Failed to find data. Status set to failed.")
-            finish_job(connection, cursor, job_id, "failed", "No email found for person")
+            _process_claimed_job(connection, cursor, job_id, match_type, job)
+        finally:
+            heartbeat_stop.set()
 
     except Exception as e:
         # Never leave a claimed job in `processing`: mark it failed.
@@ -244,6 +248,50 @@ def process_pending_jobs():
                 connection.close()
         except Exception:
             pass
+
+
+def _process_claimed_job(connection, cursor, job_id, match_type, job):
+    """Work one already-claimed (`processing`) job."""
+    search_params = json.loads(job["search_params"]) if isinstance(job["search_params"], str) else job["search_params"]
+    person_id = search_params.get("person_id")
+
+    # 1. Fetch the LinkedIn URL directly from the leads table using the slug
+    cursor.execute("SELECT linkedin_url FROM leads WHERE linkedin_slug = %s", (person_id,))
+    lead_row = cursor.fetchone()
+
+    # 2. Extract the URL (The Gold Standard)
+    linkedin_url = lead_row["linkedin_url"] if lead_row else None
+
+    print(f"[{datetime.now()}] Processing {person_id} with URL: {linkedin_url}")
+
+    if not linkedin_url:
+        print(f"Skipping {person_id}: No LinkedIn URL found.")
+        finish_job(connection, cursor, job_id, "failed", "No LinkedIn URL found for person")
+        return
+
+    # 3. The job is already claimed (`processing`) by claim_next_job.
+
+    # 4. Call the provider (Prospeo is disabled; Anysite only).
+    provider_error = None
+    try:
+        discovered_value = fetch_emails_from_anysite(linkedin_url)
+    except ProviderError as e:
+        discovered_value = None
+        provider_error = str(e)
+
+    # 5. Inject Findings & 6. Finalize with correct status
+    if provider_error:
+        print(f"Provider failure for job {job_id}: {provider_error}")
+        finish_job(connection, cursor, job_id, "failed", provider_error)
+    elif discovered_value:
+        column_name = "email" if match_type == "email" else "phone"
+        db_value = json.dumps(discovered_value)
+        cursor.execute(f"UPDATE people SET {column_name} = %s WHERE id = %s", (db_value, person_id))
+        print(f"Success: Discovered {db_value}")
+        finish_job(connection, cursor, job_id, "completed")
+    else:
+        print("Failed to find data. Status set to failed.")
+        finish_job(connection, cursor, job_id, "failed", "No email found for person")
 
 
 if __name__ == "__main__":

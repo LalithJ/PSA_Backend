@@ -7,6 +7,7 @@ import importlib.util
 import os
 import re
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -309,6 +310,23 @@ class EmailScraperTest(unittest.TestCase):
         self.run_worker(post=mock.Mock(side_effect=requests.Timeout("slow")))
 
         self.assertEqual("NOW", self.db.jobs[7]["completed_at"])
+
+    # --- item j.4: heartbeat -----------------------------------------------
+
+    def test_heartbeat_touches_updated_at_while_the_provider_runs(self):
+        self.db.add_job(8)
+        self.db.leads["p-1"] = "https://www.linkedin.com/in/someone"
+
+        def slow_post(*a, **k):
+            time.sleep(0.3)
+            return provider_response(200, payload=[{"email": "a@b.com"}])
+
+        with mock.patch.object(self.mod, "HEARTBEAT_INTERVAL_SECONDS", 0.05):
+            self.run_worker(post=slow_post)
+
+        beats = [sql for sql, _ in self.db.executed if "set updated_at = now()" in sql.lower()]
+        self.assertGreaterEqual(len(beats), 2, 'expected repeated heartbeats, got ' + str(len(beats)))
+        self.assertEqual("completed", self.db.jobs[8]["status"])
 
 
 if __name__ == "__main__":
