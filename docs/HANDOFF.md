@@ -336,6 +336,18 @@ Task 2 (fixes), commits on this branch:
 
 &#x20;         production skips it while plans (3) + topup packages (7) still seed.
 
+\[x] x. Raw-contact dead code removed: DONE.
+
+&#x20;      Deleted PeopleController::checkEmailStatus / unifyResult / transformPerson / maskString (no
+
+&#x20;      routes or callers). Rule kept: unrevealed email/phone is always null, never masked.
+
+&#x20;      Tests (SearchLimitFeatureTest, 22 OK): no route/method returns raw email/phone; search,
+
+&#x20;      show and my-contacts return null email/phone for an unrevealed user even when the DB holds
+
+&#x20;      a value.
+
 
 
 \## Known flags

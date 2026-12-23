@@ -627,6 +627,83 @@ class SearchLimitFeatureTest extends TestCase
         }
     }
 
+    public function test_no_route_points_at_a_raw_contact_method(): void
+    {
+        $routes = collect(app('router')->getRoutes())->map(fn ($r) => $r->getActionName())->all();
+
+        foreach ($routes as $action) {
+            $this->assertStringNotContainsString('checkEmailStatus', (string) $action);
+        }
+
+        $controller = \App\Http\Controllers\Api\PeopleController::class;
+        $this->assertFalse(method_exists($controller, 'checkEmailStatus'));
+        $this->assertFalse(method_exists($controller, 'unifyResult'));
+        $this->assertFalse(method_exists($controller, 'transformPerson'));
+        $this->assertFalse(method_exists($controller, 'maskString'));
+
+        // No ungated raw contact assignment left in the controller.
+        $src = file_get_contents(base_path('app/Http/Controllers/Api/PeopleController.php'));
+        $this->assertStringNotContainsString("'email' => \$data->email", $src);
+        $this->assertStringNotContainsString("'email' => \$person->email,", $src);
+        $this->assertStringNotContainsString("'phone' => \$person->phone,", $src);
+    }
+
+    public function test_unrevealed_email_and_phone_are_null_in_search_show_and_my_contacts(): void
+    {
+        if (! \Illuminate\Support\Facades\Schema::hasTable('my_contacts')) {
+            \Illuminate\Support\Facades\Schema::create('my_contacts', function ($t) {
+                $t->uuid('id')->primary();
+                $t->unsignedBigInteger('user_id');
+                $t->string('person_id');
+                $t->string('source')->default('manual');
+                $t->boolean('is_revealed')->default(false);
+                $t->timestamp('revealed_at')->nullable();
+                $t->timestamps();
+            });
+        }
+
+        $user = $this->userOn('starter');
+
+        // The DB holds real values; the user has revealed nothing.
+        $person = Person::create([
+            'id' => 'person-secret',
+            'first_name' => 'Secret',
+            'last_name' => 'Person',
+            'company' => 'Acme Ltd',
+            'position' => 'Marketing',
+            'location' => 'Colombo',
+            'email' => 'secret@example.com',
+            'phone' => '+1 555 0000',
+        ]);
+
+        \App\Models\MyContact::create([
+            'user_id' => $user->id,
+            'person_id' => $person->id,
+            'source' => 'manual',
+        ]);
+
+        $headers = $this->authHeaders($user);
+
+        // search
+        $res = $this->postJson('/api/people/search', ['company' => 'Acme', 'allowAdvanceSearch' => false], $headers)->assertOk();
+        $this->assertNull($res->json('results.0.person.email'), 'search must not leak an unrevealed email');
+        $this->assertNull($res->json('results.0.person.phone'), 'search must not leak an unrevealed phone');
+
+        // show
+        $show = $this->getJson('/api/people/' . $person->id, $headers)->assertOk();
+        $this->assertNull($show->json('person.email'));
+        $this->assertNull($show->json('person.phone'));
+
+        // my-contacts
+        $contacts = $this->getJson('/api/my-contacts', $headers)->assertOk();
+        $this->assertNull($contacts->json('contacts.0.person.email'));
+        $this->assertNull($contacts->json('contacts.0.person.phone'));
+
+        // The database still holds the values (they are gated, never masked).
+        $this->assertSame('secret@example.com', $person->fresh()->email);
+        $this->assertSame('+1 555 0000', $person->fresh()->phone);
+    }
+
     /**
      * Item t.5: analytics reads the key search_history actually stores. The
      * search below writes search_history via PeopleController itself.

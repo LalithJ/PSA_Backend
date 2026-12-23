@@ -252,36 +252,6 @@ class PeopleController extends Controller
             ]
         ]);
     }
-    private function unifyResult($data, bool $isFromPeopleTable = true): array
-    {
-        // If it's a Person model, we might need to handle it differently than a Lead model
-        if ($isFromPeopleTable) {
-            return [
-                'id' => $data->id,
-                'person' => [
-                    'id' => $data->id,
-                    'firstName' => $data->first_name,
-                    'lastName' => $data->last_name,
-                    'email' => $data->email,
-                    'phone' => $data->phone,
-                    'company' => $data->company, // Ensure this matches your frontend expectation
-                    'position' => $data->position,
-                    'location' => $data->location,
-                    'linkedinUrl' => $data->linkedin_url,
-                    'avatar' => $data->avatar,
-                    'bio' => $data->bio,
-                    'skills' => $data->skills ?? [],
-                    'experiences' => $data->experiences ?? [],
-                    'education' => $data->education ?? [],
-                ],
-                'access_map' => ['email' => false, 'phone' => false], // You can update this based on reveal status
-                'relevanceScore' => 50
-            ];
-        }
-
-        // Logic for Lead conversion (Your "Advanced" logic)
-        // ... insert your existing logic from performAdvancedLeadSearch here ...
-    }
     private function performAdvancedLeadSearch(array $validated, $user): JsonResponse
     {
         // Search-Jobs (L5 replacement): on a genuine people-miss this creates (or
@@ -859,52 +829,6 @@ class PeopleController extends Controller
         ];
     }
 
-    private function transformPerson($person, $isRevealed): array
-    {
-        $rawEmail = (string) ($person->email ?? '');
-        $rawPhone = (string) ($person->phone ?? '');
-
-        return [
-            'id' => $person->id,
-            'firstName' => $person->first_name,
-            'lastName' => $person->last_name,
-
-            'email' => $isRevealed['email']
-                ? $rawEmail
-                : ($rawEmail ? $this->maskString($rawEmail) : null),
-
-            'phone' => $isRevealed['phone']
-                ? $rawPhone
-                : ($rawPhone ? '+1 ****' : null),
-
-            'company' => $person->company,
-            'position' => $person->position,
-            'location' => $person->location,
-            'avatar' => $person->avatar_url,
-            'linkedinUrl' => $person->linkedin_url,
-            'bio' => $person->bio,
-
-            'skills' => is_array($person->skills)
-                ? $person->skills
-                : json_decode($person->skills ?? '[]', true),
-
-            'experiences' => $person->experiences,
-            'education' => $person->education,
-            'socialProfiles' => $person->socialProfiles,
-        ];
-    }
-
-    private function maskString($string)
-    {
-        if (!$string) return null;
-
-        if (str_contains($string, '@')) {
-            $parts = explode('@', $string);
-            return substr($parts[0], 0, 1) . '***@' . $parts[1];
-        }
-
-        return substr($string, 0, 3) . '****';
-    }
 
     private function calculateRelevanceScore($person, $filters): int
     {
@@ -936,21 +860,6 @@ class PeopleController extends Controller
         return $matched;
     }
 
-    public function checkEmailStatus($id)
-    {
-        $person = Person::where('id', $id)
-            ->where('email_status', 'verified')
-            ->first();
-
-        if (!$person) {
-            return response()->json(['status' => 'pending'], 202);
-        }
-
-        return response()->json([
-            'status' => 'completed',
-            'email' => $person->email
-        ]);
-    }
 
     /**
      * GET /api/my-contacts
