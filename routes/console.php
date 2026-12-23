@@ -35,3 +35,11 @@ Schedule::command('email-scraper:reconcile')
     ->withoutOverlapping(10)
 ;
 
+// AI-generation credit holds: a request that dies between the provider call
+// and the capture leaves a `held` ai_gen reservation behind. Refund the same
+// wallet once the hold TTL has passed (never touches a hold with a message).
+Schedule::command('ai-holds:release-expired')
+    ->everyMinute()
+    ->withoutOverlapping(10)
+;
+
