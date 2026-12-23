@@ -655,4 +655,38 @@ class SearchJobRealtimePollTest extends TestCase
         $this->artisan('search-jobs:run', ['--limit' => 0])->assertExitCode(0);
         $this->assertCount(1, $calls->getArrayCopy());
     }
+
+    public function test_importer_failure_is_counted_and_fails_terminally_after_the_limit(): void
+    {
+        $user = $this->user();
+        $job = $this->makeJob($user, SearchJob::STATUS_RUNNING, 40);
+
+        $provider = \Mockery::mock(SearchProviderContract::class);
+        $provider->shouldReceive('status')->andReturn(['state' => 'completed', 'progress' => 100]);
+        $provider->shouldReceive('results')->andReturn([['promoted_data' => ['people' => ['id' => 'p1', 'first_name' => 'A', 'last_name' => 'B']]]]);
+        $provider->shouldReceive('acknowledge')->andReturn([]);
+
+        $importer = \Mockery::mock(PromotedDataImporter::class);
+        $importer->shouldReceive('importResults')->andThrow(new \RuntimeException('db constraint'));
+
+        $runner = new SearchJobRunner($provider, $importer);
+
+        $out1 = $runner->runJob($job->uuid);
+        $fresh = SearchJob::query()->where('uuid', $job->uuid)->firstOrFail();
+        $this->assertSame(SearchJob::STATUS_RUNNING, $fresh->status);
+        $this->assertSame('import_failed', $out1['note'] ?? null);
+
+        $runner->runJob($job->uuid);
+        $fresh->refresh();
+        $this->assertSame(SearchJob::STATUS_RUNNING, $fresh->status);
+
+        $runner->runJob($job->uuid);
+        $fresh->refresh();
+        $this->assertSame(SearchJob::STATUS_FAILED, $fresh->status, 'third failure is terminal');
+        $this->assertNull($fresh->active_fingerprint);
+
+        $attempt = SearchProviderAttempt::where('search_job_uuid', $job->uuid)->firstOrFail();
+        $this->assertSame('failed', $attempt->status);
+        $this->assertSame(3, (int) ($attempt->metadata['import_failures'] ?? 0));
+    }
 }

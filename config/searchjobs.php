@@ -47,5 +47,10 @@ return [
     | Reconciler (L4 runner) defaults
     |--------------------------------------------------------------------------
     */
-    'stale_job_age_seconds' => (int) env('SEARCH_JOBS_STALE_AGE', 60 * 60), // fence stuck active jobs to failed
+    'stale_job_age_seconds' => (int) env('SEARCH_JOBS_STALE_AGE', 60 * 30), // fence stuck active jobs to failed (30 min)
+
+    // Importer failures are counted on the attempt; the job fails terminally
+    // after this many consecutive failed import ticks (a poison record cannot
+    // replay forever).
+    'import_failure_limit' => (int) env('SEARCH_JOBS_IMPORT_FAILURE_LIMIT', 3),
 ];

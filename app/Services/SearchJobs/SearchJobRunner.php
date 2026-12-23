@@ -318,7 +318,42 @@ class SearchJobRunner
                 ];
             }
 
-            $imported = $this->importer->importResults($records);
+            $imported = null;
+            try {
+                $imported = $this->importer->importResults($records);
+            } catch (\Throwable $e) {
+                // Importer failure: count it on the attempt and fail terminally
+                // after a small limit, so a poison record can never replay forever.
+                report($e);
+
+                $meta = is_array($attempt?->metadata) ? $attempt->metadata : [];
+                $failures = ((int) ($meta['import_failures'] ?? 0)) + 1;
+                $limit = max(1, (int) config('searchjobs.import_failure_limit', 3));
+                $meta['import_failures'] = $failures;
+
+                if ($failures >= $limit) {
+                    $this->finish($job, SearchJob::STATUS_FAILED, 'Import failed after ' . $failures . ' attempts');
+                    $attempt?->update([
+                        'status' => 'failed',
+                        'outcome' => 'failed',
+                        'error_message' => 'Import failed: ' . $e->getMessage(),
+                        'completed_at' => now(),
+                        'metadata' => $meta,
+                    ]);
+
+                    return [
+                        'response' => ['uuid' => $job->uuid, 'status' => SearchJob::STATUS_FAILED, 'error' => 'import_failed'],
+                        'ack' => false,
+                    ];
+                }
+
+                $attempt?->update(['metadata' => $meta]);
+
+                return [
+                    'response' => ['uuid' => $job->uuid, 'status' => $job->status, 'note' => 'import_failed'],
+                    'ack' => false,
+                ];
+            }
 
             if ($imported < 1) {
                 $this->finish($job, SearchJob::STATUS_NO_RESULTS, 'No record was importable', 0);
