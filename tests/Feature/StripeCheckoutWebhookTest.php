@@ -794,11 +794,9 @@ class StripeCheckoutWebhookTest extends TestCase
 
         $this->assertSame([], $found, 'live code still references removed Stripe subscription methods');
 
-        // SubscriptionService no longer has the Stripe checkout entry points.
-        $service = file_get_contents(base_path('app/Services/SubscriptionService.php'));
-        $this->assertStringNotContainsString('function subscribe(', $service);
-        $this->assertStringNotContainsString('function createPayment(', $service);
-        $this->assertStringNotContainsString('Cashier', $service);
+        // SubscriptionService (Stripe checkout + applySubscription) has no callers
+        // and was deleted after the Stripe-subscription retirement.
+        $this->assertFileDoesNotExist(base_path('app/Services/SubscriptionService.php'));
     }
 
     public function test_webhook_topup_incomplete_metadata_alerts_ops_with_ids_only(): void
