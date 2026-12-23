@@ -4,7 +4,7 @@
 
 Repo: M:\\Projects\\Laravel\\PSA\\PSA\_Updated\_Version\\psb
 
-Branch: audit/credit-flow-verification (unpushed; latest commit 539efe2)
+Branch: audit/credit-flow-verification (unpushed; latest commit 6c88104)
 
 
 
@@ -139,6 +139,22 @@ Task 2 (fixes), commits on this branch:
 &#x20;         false, config/topup.php). Existing direct-purchase test flipped to expect 422; admin and
 
 &#x20;         flag-on tests added.
+
+\[x] n. FINAL top-up catalog: DONE (9d60b40 seeder, 0216ef1 tests, 6c88104 docs).
+
+&#x20;      reveal 50/100/300/1000 (\$5/\$9/\$25/\$75), ai_gen 200/600/2000 (\$5/\$7/\$16); all
+
+&#x20;      payment\_gateway\_required=true; stripe\_price\_id from config('topup.prices')
+
+&#x20;      (STRIPE\_TOPUP\_PRICE\_\<WALLET\_N\> env, blank default); active only with a price id.
+
+&#x20;      Seeder idempotent on (wallet,credits), never blanks a stored id, deactivates old rows
+
+&#x20;      (keeps them). Local dev DB people\_search\_gui seeded: 7 final (inactive, no env ids) +
+
+&#x20;      4 old-only rows deactivated. Runbook: docs/TOPUP\_PACKAGES\_RUNBOOK.md.
+
+&#x20;      Tests: TopupPackageSeederTest (6), TopUpFeatureTest (19), StripeCheckoutWebhookTest (22).
 
 
 
